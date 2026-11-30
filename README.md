@@ -2,7 +2,7 @@
 
 MoonFuzzy 是面向 MoonBit 的模糊推理库原型：把连续数值、语言变量、隶属集合与 IF–THEN 规则组合起来，计算 Mamdani 或 Sugeno 输出。它处理的是模糊逻辑控制，不是 fuzzy string matching（文本模糊搜索）。
 
-> **交付状态（2026-11-26）：**GitHub 公开仓库已建立，主分支提交 `ed111c4e947a844fc9139c8771d778365a27bc2c` 的 MoonBit CI 已通过（检查、WASM 测试与下游示例）。GitHub Release 和 MoonCakes 首发版本仍待发布，因此当前还不能安装公开包。
+> **0.1.1 修复版（2026-11-30）：**修正分段线性质心一阶矩、非有限数值校验、模型数组快照和外部解模糊策略访问性。模块为 `Cx330cnn/moonfuzzy@0.1.1`；[Release](https://github.com/Cx330cnn/moonfuzzy/releases/tag/0.1.1)、[MoonCakes 中文文档](https://mooncakes.io/docs/Cx330cnn/moonfuzzy)、[CI](https://github.com/Cx330cnn/moonfuzzy/actions/workflows/moonbit.yml)。
 
 ## 适用场景与用户
 
@@ -14,19 +14,19 @@ MoonFuzzy 是面向 MoonBit 的模糊推理库原型：把连续数值、语言�
 
 ## 当前功能
 
-- 三角形、梯形、单点、Gaussian、Sigmoid、左肩形和右肩形隶属函数；形状参数进行基本校验。
+- 三角形、梯形、单点、Gaussian、Sigmoid、左肩形和右肩形隶属函数；形状参数拒绝 NaN/Infinity 和无效顺序。
 - 有界语言变量、批量 fuzzify、并列最大标签查询、归一化 Gini 模糊分类歧义度，以及网格化语言分区缺口扫描/域归一化。
 - `AND`、`OR`、`NOT` 前件树；minimum-AND/maximum-OR、product-AND/probabilistic-sum-OR，以及明确标注为非标准 max-max 的连接策略。
 - 加权规则；建模时检查变量/集合重名、规则前件/后件引用与 Sugeno 系数维度；按规则索引返回原始与加权激活值，并可对调用方提供的输入样本集计算经验覆盖率；Sugeno API 可逐条报告激活度、后件值及加权项；Mamdani trace API 可导出每条规则的采样蕴涵曲线、聚合曲线与清晰值；同一模型支持输入域校验和批量推理。
-- Mamdani：默认采样输出域、最小蕴涵/最大聚合与离散质心；扩展 API 可选择积蕴涵、概率和聚合及多种解模糊策略。
+- Mamdani：默认采样输出域、最小蕴涵/最大聚合与分段线性采样质心；扩展 API 可选择积蕴涵、概率和聚合及多种解模糊策略。
 - Sugeno：零阶常数与一阶线性后件的加权平均。
 - 采样曲线提供面积、离散 alpha-cut、线性插值及质心/面积平分近似/最大隶属度均值；模糊集合还支持解析 alpha-cut 和采样 fuzzy-Jaccard 比较。
 
-`defuzzify` 是采样数组工具；当前 Mamdani system API 固定采用质心。解模糊工具中的 Bisector 通过离散梯形段面积累计，并在线性坐标比例上近似段内位置，不声称解析精确。
+`defuzzify` 是采样数组工具；`infer_mamdani` 默认采用质心，`infer_mamdani_with` / `infer_mamdani_trace` 可传入公开的 `SampledCentroid`、`Bisector`、`MeanOfMaximum`。质心按相邻样本之间的线性曲线计算面积与一阶矩，而非简单样本加权均值。解模糊工具中的 Bisector 通过离散梯形段面积累计，并在线性坐标比例上近似段内位置，不声称解析精确。
 
 ## 本地运行
 
-需要 MoonBit 工具链；已验证 MoonBit 工具链 `0.1.20261119`。在本地仓库根目录运行：
+本地及 CI 固定官方工具链 `1.0.0-rc1+3c0520448`（`moonc v1.0.0-rc1+3c0520448`，`moon/moonrun 0.1.20261126`）。Unix 安装：`curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash -s -- '1.0.0-rc1+3c0520448'`。Windows 使用官方安装脚本并指定同一版本。已验证 WASM、wasm-gc 和 JS（JS 需要 Node.js）。在仓库根目录运行：
 
 ```sh
 moon info
@@ -36,15 +36,15 @@ moon test --target wasm --deny-warn
 moon run --target wasm cmd/main
 ```
 
-示例构造一个温度到风扇命令的 Sugeno 控制器；输入 `5.0` 时，两条规则等强激活，输出 `50`。示例源代码位于 [`cmd/main/main.mbt`](cmd/main/main.mbt)。当前 31 项白盒测试覆盖形状边界与采样不变量、参数错误、模型引用完整性、Mamdani/Sugeno 数值结果、批量等价性、规则覆盖诊断、分类歧义、alpha-cut 及采样曲线工具。
+示例构造一个温度到风扇命令的 Sugeno 控制器；输入 `5.0` 时，两条规则等强激活，输出 `50`。示例源代码位于 [`cmd/main/main.mbt`](cmd/main/main.mbt)。当前 43 项测试（38 项白盒、5 项公开入口黑盒）覆盖形状边界与不变量、参数错误、模型引用、Mamdani/Sugeno 独立数值预期、批量等价、规则覆盖/trace、分类、alpha-cut、采样工具、非有限数值与数组快照。将上述命令中的 `wasm` 替换为 `wasm-gc` 或 `js` 可复验其它受测目标。
 
-## 下游接入（发布后使用）
+## 下游接入
 
-模块名为 `Cx330cnn/moonfuzzy`，拟发布版本为 `0.1.0`。**Release 和 MoonCakes 发布与消费者验证完成前不可安装。**发布后可运行 `moon add Cx330cnn/moonfuzzy@0.1.0`，或在消费者的 `moon.mod` 中固定版本：
+创建独立目录，运行 `moon new fuzzy-consumer` 并进入该目录，再运行 `moon add Cx330cnn/moonfuzzy@0.1.1`。模块名为 `Cx330cnn/moonfuzzy`，版本固定为 `0.1.1`。也可在消费者的 `moon.mod` 中固定依赖：
 
 ```moonbit
 import {
-  "Cx330cnn/moonfuzzy@0.1.0"
+  "Cx330cnn/moonfuzzy@0.1.1"
 }
 ```
 
@@ -95,17 +95,33 @@ fn main {
 }
 ```
 
-它输出 `50`。完整源代码（含包配置）位于 [`cmd/main/main.mbt`](cmd/main/main.mbt) 与 [`cmd/main/moon.pkg`](cmd/main/moon.pkg)。该示例会在 CI 中通过 `moon run --target wasm cmd/main` 执行。
+它输出 `50`。完整源代码（含包配置）位于 [`cmd/main/main.mbt`](cmd/main/main.mbt) 与 [`cmd/main/moon.pkg`](cmd/main/moon.pkg)。上面代码放入消费者的 `cmd/main/main.mbt` 后执行 `moon check --target wasm --deny-warn`、`moon build --target wasm --deny-warn` 和 `moon run --target wasm cmd/main`，输出 `50`。仓库自带示例会额外打印说明文字，CI 逐目标执行。
+
+## API 与错误边界
+
+| 任务 | 公开入口 | 行为 |
+| --- | --- | --- |
+| 定义模型 | 形状构造器、`variable`、`rule`、`system` | Result 返回参数/名称/引用/系数维度错误；构造器复制外部数组 |
+| 规则推理 | `infer_sugeno`、`infer_mamdani[_with]` | 输入数量、非有限输入、无规则激活或无输出面积返回错误 |
+| 解释与批处理 | `activations`、`coverage`、`sugeno_contributions`、`infer_mamdani_trace`、`infer_*_batch` | 保留规则/样本顺序；批处理中首个错误直接返回 |
+| 语言诊断 | `fuzzify[_many]`、`classify`、`partition_gaps`、`normalize` | 分类歧义是归一化 Gini，不是概率置信度 |
+| 曲线分析 | `sample_set`、`area`、`alpha_cut`、`membership_at`、`defuzzify_*`、`fuzzy_jaccard` | 先验证整个采样轴与 grades，再查询/积分；采样 alpha-cut 是网格范围 |
+
+- 模型构造器拒绝非有限形状、域、规则权重及 Sugeno 系数。`membership(NaN/Infinity)` 为 `0`；无需 Result 的隶属函数和低层连接词不是通用数值验证器。
+- 推理接受**有限**域外输入（集合计算/线性后件可外推）；要强制传感器域约束，请先调用 `validate_input`。推理并不自动截断到声明输出域。
+- 采样轴须有限、严格升序，隶属度须有限且在 [0,1]；`NonIncreasingAxis` 也表示非有限坐标/查询，`GradeOutOfRange` 也表示非有限 grade。
+- `variable` / `system` 保存传入数组及嵌套集合/系数的快照；但公开结构可读取的数组仍可被持有者修改。将已建模型与其 trace/curve 视为只读，不承诺恶意修改模型自身数组后仍合法。
 
 ## 限制与非目标
 
 - 不支持 FCL / IEC 61131-7 文件导入导出、持久化模型格式、规则学习/优化、统计不确定性或自动校准。
 - 目前没有实时性、数值稳定性或嵌入式内存用量保证；Mamdani 运行成本随规则数、输出变量数和分辨率增长。
-- 尚未建立 native、JS、wasm-gc 等完整目标矩阵，也没有真实云端 CI。
+- CI 覆盖 WASM、wasm-gc、JS 的检查、构建、测试与示例；Windows 本机 native 仅类型检查通过，运行因缺少 C 编译器未验证，因此 native 不列为当前支持目标。
+- 不提供不可信输入沙箱：规则树深度、规则数量、批大小和采样分辨率由调用方限制；超大有限数仍可能发生浮点上溢/下溢，不提供全数域数值稳定性或硬实时保证。
 - 当前示例是集成路径演示，不是硬件控制器或工业安全验证。
 
 ## 许可、设计来源与 AI 使用
 
 项目代码使用 Apache-2.0，见 [`LICENSE`](LICENSE)。实现按公开的 Mamdani/Sugeno 模糊推理概念编写；没有复制 `fuzzy_match` 或 `fuzzyscore.mbt` 的代码。数学设计参考 Mamdani 与 Assilian 的模糊逻辑控制实验（[DOI](https://doi.org/10.1016/S0020-7373(75)80002-2)），以及 Takagi 与 Sugeno 的系统辨识模型（[DOI](https://doi.org/10.1109/TSMC.1985.6313399)）；这些是算法背景来源，不是复制代码的许可。项目不依赖 scikit-fuzzy 或 MoonBit fuzzy string-matching 包，也未移植其实现。AI 辅助参与了原型实现、测试和文档编写；代码仍需独立维护审阅。
 
-有限查重范围、相邻项目比较和未完成事项见 [`docs/competition/duplicate-check.md`](docs/competition/duplicate-check.md)。
+有限查重范围、相邻项目比较和限制见 [`docs/competition/duplicate-check.md`](docs/competition/duplicate-check.md)。

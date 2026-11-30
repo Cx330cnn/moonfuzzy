@@ -62,7 +62,13 @@ pub fn triangle(
   if name == "" {
     return Err(EmptyName)
   }
-  if left > peak || peak > right || left == right {
+  if !finite(left) ||
+    !finite(peak) ||
+    !finite(right) ||
+    !finite(right - left) ||
+    left > peak ||
+    peak > right ||
+    left == right {
     return Err(InvalidShape)
   }
   Ok({ name, shape: Triangle(left, peak, right), })
@@ -80,7 +86,12 @@ pub fn trapezoid(
   if name == "" {
     return Err(EmptyName)
   }
-  if left > shoulder_left ||
+  if !finite(left) ||
+    !finite(shoulder_left) ||
+    !finite(shoulder_right) ||
+    !finite(right) ||
+    !finite(right - left) ||
+    left > shoulder_left ||
     shoulder_left > shoulder_right ||
     shoulder_right > right ||
     left == right {
@@ -95,12 +106,18 @@ pub fn singleton(name : String, value : Double) -> Result[FuzzySet, FuzzyError] 
   if name == "" {
     return Err(EmptyName)
   }
+  if !finite(value) {
+    return Err(InvalidShape)
+  }
   Ok({ name, shape: Singleton(value), })
 }
 
 ///|
 /// Return the degree to which a crisp value belongs to a set, in [0, 1].
 pub fn FuzzySet::membership(self : FuzzySet, value : Double) -> Double {
+  if !finite(value) {
+    return 0.0
+  }
   match self.shape {
     Triangle(a, b, c) =>
       if value < a || value > c {
@@ -158,10 +175,13 @@ pub fn variable(
   if name == "" {
     return Err(EmptyName)
   }
-  if minimum >= maximum {
+  if !finite(minimum) ||
+    !finite(maximum) ||
+    !finite(maximum - minimum) ||
+    minimum >= maximum {
     return Err(EmptyDomain)
   }
-  Ok({ name, minimum, maximum, sets, })
+  Ok({ name, minimum, maximum, sets: sets.copy(), })
 }
 
 ///|
@@ -245,10 +265,24 @@ pub fn rule(
   consequent : Consequent,
   weight : Double,
 ) -> Result[Rule, FuzzyError] {
-  if weight < 0.0 || weight > 1.0 {
+  if !finite(weight) || weight < 0.0 || weight > 1.0 {
     return Err(InvalidWeight)
   }
-  Ok({ antecedent, consequent, weight, })
+  match consequent {
+    SugenoConstant(_, value) if !finite(value) => return Err(InvalidShape)
+    SugenoLinear(_, bias, coefficients) => {
+      if !finite(bias) {
+        return Err(InvalidShape)
+      }
+      for coefficient in coefficients {
+        if !finite(coefficient) {
+          return Err(InvalidShape)
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok({ antecedent, consequent: snapshot_consequent(consequent), weight, })
 }
 
 ///|
@@ -274,7 +308,12 @@ pub fn system(
     Err(error) => return Err(error)
     Ok(_) => ()
   }
-  Ok({ inputs, outputs, rules, connective, })
+  Ok({
+    inputs: inputs.map(snapshot_variable),
+    outputs: outputs.map(snapshot_variable),
+    rules: rules.map(snapshot_rule),
+    connective,
+  })
 }
 
 ///|
@@ -403,6 +442,10 @@ pub fn System::infer_mamdani_with(
   }
   if resolution < 2 {
     return Err(InvalidResolution)
+  }
+  match validate_finite_inputs(self.inputs, values) {
+    Err(error) => return Err(error)
+    Ok(_) => ()
   }
   let results = Array()
   for output in self.outputs {
@@ -583,6 +626,10 @@ pub fn System::infer_sugeno(
   if values.length() != self.inputs.length() {
     return Err(InputCount(self.inputs.length(), values.length()))
   }
+  match validate_finite_inputs(self.inputs, values) {
+    Err(error) => return Err(error)
+    Ok(_) => ()
+  }
   let result = Array()
   for output in self.outputs {
     let mut numerator = 0.0
@@ -681,7 +728,7 @@ pub fn sugeno_linear(
   bias : Double,
   coefficients : Array[Double],
 ) -> Consequent {
-  SugenoLinear(output_name, bias, coefficients)
+  SugenoLinear(output_name, bias, coefficients.copy())
 }
 
 ///|
@@ -719,7 +766,7 @@ pub fn gaussian(
   if name == "" {
     return Err(EmptyName)
   }
-  if spread <= 0.0 {
+  if !finite(center) || !finite(spread) || spread <= 0.0 {
     return Err(InvalidShape)
   }
   Ok({ name, shape: Gaussian(center, spread), })
@@ -735,7 +782,7 @@ pub fn sigmoid(
   if name == "" {
     return Err(EmptyName)
   }
-  if slope == 0.0 {
+  if !finite(center) || !finite(slope) || slope == 0.0 {
     return Err(InvalidShape)
   }
   Ok({ name, shape: Sigmoid(slope, center), })
@@ -751,7 +798,10 @@ pub fn left_shoulder(
   if name == "" {
     return Err(EmptyName)
   }
-  if plateau_end >= zero_start {
+  if !finite(plateau_end) ||
+    !finite(zero_start) ||
+    !finite(zero_start - plateau_end) ||
+    plateau_end >= zero_start {
     return Err(InvalidShape)
   }
   Ok({ name, shape: LeftShoulder(plateau_end, zero_start), })
@@ -767,7 +817,10 @@ pub fn right_shoulder(
   if name == "" {
     return Err(EmptyName)
   }
-  if zero_end >= plateau_start {
+  if !finite(zero_end) ||
+    !finite(plateau_start) ||
+    !finite(plateau_start - zero_end) ||
+    zero_end >= plateau_start {
     return Err(InvalidShape)
   }
   Ok({ name, shape: RightShoulder(zero_end, plateau_start), })
@@ -825,6 +878,10 @@ pub fn System::activations(
   if values.length() != self.inputs.length() {
     return Err(InputCount(self.inputs.length(), values.length()))
   }
+  match validate_finite_inputs(self.inputs, values) {
+    Err(error) => return Err(error)
+    Ok(_) => ()
+  }
   let result = Array()
   let mut index = 0
   while index < self.rules.length() {
@@ -851,7 +908,7 @@ pub fn System::activations(
 
 ///|
 /// Strategy for converting a sampled fuzzy output into one crisp value.
-pub enum Defuzzification {
+pub(all) enum Defuzzification {
   SampledCentroid
   Bisector
   MeanOfMaximum
@@ -876,6 +933,10 @@ pub fn defuzzify(
   grades : Array[Double],
   strategy : Defuzzification,
 ) -> Result[Double, SampleError] {
+  match validate_samples(axis, grades) {
+    Err(error) => return Err(error)
+    Ok(_) => ()
+  }
   if axis.length() != grades.length() {
     return Err(SampleCountMismatch)
   }
@@ -923,7 +984,13 @@ pub fn defuzzify(
         let width = axis[j] - axis[j - 1]
         let area = width * (grades[j - 1] + grades[j]) / 2.0
         total_area = total_area + area
-        moment = moment + area * (axis[j - 1] + axis[j]) / 2.0
+        if area > 0.0 {
+          let center = axis[j - 1] +
+            width *
+            (grades[j - 1] + 2.0 * grades[j]) /
+            (3.0 * (grades[j - 1] + grades[j]))
+          moment = moment + area * center
+        }
         j = j + 1
       }
       if total_area == 0.0 {
@@ -1094,7 +1161,10 @@ pub fn sample_set(
   maximum : Double,
   resolution : Int32,
 ) -> Result[SampledCurve, FuzzyError] {
-  if minimum >= maximum {
+  if !finite(minimum) ||
+    !finite(maximum) ||
+    !finite(maximum - minimum) ||
+    minimum >= maximum {
     return Err(EmptyDomain)
   }
   if resolution < 2 {
@@ -1116,6 +1186,10 @@ pub fn sample_set(
 ///|
 /// Return the sampled area under a validated membership curve.
 pub fn SampledCurve::area(self : SampledCurve) -> Result[Double, SampleError] {
+  match validate_samples(self.axis, self.grades) {
+    Err(error) => return Err(error)
+    Ok(_) => ()
+  }
   if self.axis.length() != self.grades.length() {
     return Err(SampleCountMismatch)
   }
@@ -1149,8 +1223,12 @@ pub fn SampledCurve::alpha_cut(
   self : SampledCurve,
   alpha : Double,
 ) -> Result[(Double, Double)?, SampleError] {
-  if alpha < 0.0 || alpha > 1.0 {
+  if !finite(alpha) || alpha < 0.0 || alpha > 1.0 {
     return Err(GradeOutOfRange)
+  }
+  match validate_samples(self.axis, self.grades) {
+    Err(error) => return Err(error)
+    Ok(_) => ()
   }
   if self.axis.length() != self.grades.length() {
     return Err(SampleCountMismatch)
@@ -1293,7 +1371,7 @@ pub fn System::coverage(
   if samples.length() == 0 {
     return Err(EmptySamples)
   }
-  if threshold < 0.0 || threshold > 1.0 {
+  if !finite(threshold) || threshold < 0.0 || threshold > 1.0 {
     return Err(InvalidCoverageThreshold)
   }
   let uncovered = Array()
@@ -1350,6 +1428,10 @@ pub fn System::sugeno_contributions(
 ) -> Result[Array[SugenoContribution], FuzzyError] {
   if values.length() != self.inputs.length() {
     return Err(InputCount(self.inputs.length(), values.length()))
+  }
+  match validate_finite_inputs(self.inputs, values) {
+    Err(error) => return Err(error)
+    Ok(_) => ()
   }
   if find_variable(self.outputs, output_name) is None {
     return Err(MissingOutput(output_name))
@@ -1484,7 +1566,7 @@ pub fn LinguisticVariable::partition_gaps(
   if resolution < 2 {
     return Err(InvalidResolution)
   }
-  if minimum_grade <= 0.0 || minimum_grade > 1.0 {
+  if !finite(minimum_grade) || minimum_grade <= 0.0 || minimum_grade > 1.0 {
     return Err(InvalidShape)
   }
   let gaps = Array()
@@ -1527,10 +1609,13 @@ pub fn FuzzySet::alpha_cut(
   minimum : Double,
   maximum : Double,
 ) -> Result[(Double, Double)?, FuzzyError] {
-  if alpha <= 0.0 || alpha > 1.0 {
+  if !finite(alpha) || alpha <= 0.0 || alpha > 1.0 {
     return Err(InvalidShape)
   }
-  if minimum >= maximum {
+  if !finite(minimum) ||
+    !finite(maximum) ||
+    !finite(maximum - minimum) ||
+    minimum >= maximum {
     return Err(EmptyDomain)
   }
   let interval = match self.shape {
@@ -1645,7 +1730,7 @@ pub fn LinguisticVariable::normalize(
   self : LinguisticVariable,
   value : Double,
 ) -> Result[Double, FuzzyError] {
-  if value < self.minimum || value > self.maximum {
+  if !finite(value) || value < self.minimum || value > self.maximum {
     return Err(ValueOutsideDomain(self.name))
   }
   Ok((value - self.minimum) / (self.maximum - self.minimum))
@@ -1657,7 +1742,7 @@ pub fn LinguisticVariable::denormalize(
   self : LinguisticVariable,
   normalized : Double,
 ) -> Result[Double, FuzzyError] {
-  if normalized < 0.0 || normalized > 1.0 {
+  if !finite(normalized) || normalized < 0.0 || normalized > 1.0 {
     return Err(ValueOutsideUnitInterval)
   }
   Ok(self.minimum + normalized * (self.maximum - self.minimum))
@@ -1675,7 +1760,9 @@ pub fn System::validate_input(
   let mut index = 0
   while index < values.length() {
     let variable = self.inputs[index]
-    if values[index] < variable.minimum || values[index] > variable.maximum {
+    if !finite(values[index]) ||
+      values[index] < variable.minimum ||
+      values[index] > variable.maximum {
       return Err(ValueOutsideDomain(variable.name))
     }
     index = index + 1
@@ -1689,11 +1776,18 @@ pub fn SampledCurve::membership_at(
   self : SampledCurve,
   value : Double,
 ) -> Result[Double?, SampleError] {
+  match validate_samples(self.axis, self.grades) {
+    Err(error) => return Err(error)
+    Ok(_) => ()
+  }
   if self.axis.length() != self.grades.length() {
     return Err(SampleCountMismatch)
   }
   if self.axis.length() < 2 {
     return Err(TooFewSamples)
+  }
+  if !finite(value) {
+    return Err(NonIncreasingAxis)
   }
   if value < self.axis[0] || value > self.axis[self.axis.length() - 1] {
     return Ok(None)
@@ -1722,4 +1816,83 @@ pub fn SampledCurve::membership_at(
     index = index + 1
   }
   Ok(Some(self.grades[self.grades.length() - 1]))
+}
+
+///|
+// IEEE-754: finite values subtract from themselves to zero; NaN and infinities do not.
+fn finite(value : Double) -> Bool {
+  value - value == 0.0
+}
+
+///|
+// Snapshot the sole mutable payload in a consequent, including direct enum construction.
+fn snapshot_consequent(value : Consequent) -> Consequent {
+  match value {
+    SugenoLinear(name, bias, coefficients) =>
+      SugenoLinear(name, bias, coefficients.copy())
+    _ => value
+  }
+}
+
+///|
+fn validate_finite_inputs(
+  inputs : Array[LinguisticVariable],
+  values : Array[Double],
+) -> Result[Unit, FuzzyError] {
+  let mut index = 0
+  while index < values.length() {
+    if !finite(values[index]) {
+      return Err(ValueOutsideDomain(inputs[index].name))
+    }
+    index = index + 1
+  }
+  Ok(())
+}
+
+///|
+// Validate every knot before a public operation can return an interpolated or empty result.
+fn validate_samples(
+  axis : Array[Double],
+  grades : Array[Double],
+) -> Result[Unit, SampleError] {
+  if axis.length() != grades.length() {
+    return Err(SampleCountMismatch)
+  }
+  if axis.length() < 2 {
+    return Err(TooFewSamples)
+  }
+  let mut index = 0
+  while index < axis.length() {
+    if !finite(axis[index]) {
+      return Err(NonIncreasingAxis)
+    }
+    if index > 0 &&
+      (axis[index] <= axis[index - 1] || !finite(axis[index] - axis[index - 1])) {
+      return Err(NonIncreasingAxis)
+    }
+    if !finite(grades[index]) || grades[index] < 0.0 || grades[index] > 1.0 {
+      return Err(GradeOutOfRange)
+    }
+    index = index + 1
+  }
+  Ok(())
+}
+
+///|
+fn snapshot_variable(value : LinguisticVariable) -> LinguisticVariable {
+  {
+    name: value.name,
+    minimum: value.minimum,
+    maximum: value.maximum,
+    sets: value.sets.copy(),
+  }
+}
+
+///|
+fn snapshot_rule(value : Rule) -> Rule {
+  {
+    antecedent: value.antecedent,
+    consequent: snapshot_consequent(value.consequent),
+    weight: value.weight,
+  }
 }

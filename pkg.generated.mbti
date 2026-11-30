@@ -125,7 +125,7 @@ pub struct CoverageReport {
   average_strength : Double
 }
 
-pub enum Defuzzification {
+pub(all) enum Defuzzification {
   SampledCentroid
   Bisector
   MeanOfMaximum
