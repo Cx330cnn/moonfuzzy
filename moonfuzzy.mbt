@@ -429,6 +429,8 @@ pub fn System::infer_mamdani(
 
 ///|
 /// Evaluate Mamdani rules with explicit implication, aggregation, and defuzzifier.
+/// Resolution is the uniform base-grid count (at least two); active consequent
+/// shape landmarks refine the grid so a narrow support cannot fall between samples.
 pub fn System::infer_mamdani_with(
   self : System,
   values : Array[Double],
@@ -437,67 +439,13 @@ pub fn System::infer_mamdani_with(
   aggregation : Aggregation,
   defuzzification : Defuzzification,
 ) -> Result[Array[Double], FuzzyError] {
-  if values.length() != self.inputs.length() {
-    return Err(InputCount(self.inputs.length(), values.length()))
+  match
+    self.mamdani_evaluate(
+      values, resolution, implication, aggregation, defuzzification, false,
+    ) {
+    Err(error) => Err(error)
+    Ok(trace) => Ok(trace.outputs.map(output => output.crisp_value))
   }
-  if resolution < 2 {
-    return Err(InvalidResolution)
-  }
-  match validate_finite_inputs(self.inputs, values) {
-    Err(error) => return Err(error)
-    Ok(_) => ()
-  }
-  let results = Array()
-  for output in self.outputs {
-    let axis = Array()
-    let grades = Array()
-    let step = (output.maximum - output.minimum) / (resolution - 1).to_double()
-    let mut point = 0
-    while point < resolution {
-      let x = output.minimum + point.to_double() * step
-      axis.push(x)
-      let mut aggregate = 0.0
-      for current_rule in self.rules {
-        match current_rule.consequent {
-          Mamdani(output_name, set_name) if output_name == output.name => {
-            let firing = match
-              evaluate_antecedent(
-                current_rule.antecedent,
-                self.inputs,
-                values,
-                self.connective,
-              ) {
-              Err(error) => return Err(error)
-              Ok(grade) => grade * current_rule.weight
-            }
-            match find_set(output, set_name) {
-              None => return Err(MissingConsequent(output.name, set_name))
-              Some(set) => {
-                let membership = set.membership(x)
-                let implied = match implication {
-                  MinimumImplication => and_min(firing, membership)
-                  ProductImplication => firing * membership
-                }
-                aggregate = match aggregation {
-                  MaximumAggregation => or_max(aggregate, implied)
-                  ProbabilisticAggregation =>
-                    or_probabilistic(aggregate, implied)
-                }
-              }
-            }
-          }
-          _ => ()
-        }
-      }
-      grades.push(aggregate)
-      point = point + 1
-    }
-    match defuzzify(axis, grades, defuzzification) {
-      Err(_) => return Err(NoFiredRule(output.name))
-      Ok(value) => results.push(value)
-    }
-  }
-  Ok(results)
 }
 
 ///|
@@ -527,7 +475,8 @@ pub struct MamdaniInferenceTrace {
 ///|
 /// Evaluate Mamdani inference and retain sampled contributions for inspection.
 /// Each contribution's grades align with its output trace's axis. Contributions
-/// are emitted in output order, then in the original rule order.
+/// are emitted in output order, then in the original rule order. The final axis
+/// can exceed resolution because active consequent landmarks are merged in.
 pub fn System::infer_mamdani_trace(
   self : System,
   values : Array[Double],
@@ -535,6 +484,23 @@ pub fn System::infer_mamdani_trace(
   implication : Implication,
   aggregation : Aggregation,
   defuzzification : Defuzzification,
+) -> Result[MamdaniInferenceTrace, FuzzyError] {
+  self.mamdani_evaluate(
+    values, resolution, implication, aggregation, defuzzification, true,
+  )
+}
+
+///|
+// One engine for normal inference and diagnostics. Evaluate antecedents once;
+// positive activation and positive sampled area are distinct conditions.
+fn System::mamdani_evaluate(
+  self : System,
+  values : Array[Double],
+  resolution : Int32,
+  implication : Implication,
+  aggregation : Aggregation,
+  defuzzification : Defuzzification,
+  retain_trace : Bool,
 ) -> Result[MamdaniInferenceTrace, FuzzyError] {
   if values.length() != self.inputs.length() {
     return Err(InputCount(self.inputs.length(), values.length()))
@@ -549,72 +515,213 @@ pub fn System::infer_mamdani_trace(
   let outputs = Array()
   let contributions = Array()
   for output in self.outputs {
-    let axis = Array()
-    let aggregate_grades = Array()
-    let per_rule = Array()
-    let step = (output.maximum - output.minimum) / (resolution - 1).to_double()
+    let base_axis = match
+      uniform_axis(output.minimum, output.maximum, resolution) {
+      Err(error) => return Err(error)
+      Ok(axis) => axis
+    }
+    let mut has_firing = false
     let mut rule_index = 0
     while rule_index < self.rules.length() {
-      let current_rule = self.rules[rule_index]
-      match current_rule.consequent {
+      match self.rules[rule_index].consequent {
         Mamdani(output_name, set_name) if output_name == output.name => {
           let set = match find_set(output, set_name) {
             None => return Err(MissingConsequent(output.name, set_name))
             Some(found) => found
           }
-          let grades = Array()
-          let firing = activations[rule_index].weighted_grade
-          let mut point = 0
-          while point < resolution {
-            let x = output.minimum + point.to_double() * step
-            let membership = set.membership(x)
-            let implied = match implication {
-              MinimumImplication => and_min(firing, membership)
-              ProductImplication => firing * membership
-            }
-            grades.push(implied)
-            point = point + 1
+          if activations[rule_index].weighted_grade > 0.0 {
+            has_firing = true
+            add_shape_knots(
+              base_axis,
+              set.shape,
+              output.minimum,
+              output.maximum,
+            )
           }
-          per_rule.push({
-            rule_index,
-            firing_strength: firing,
-            implied_grades: grades,
-          })
         }
         _ => ()
       }
       rule_index = rule_index + 1
     }
-    let mut point = 0
-    while point < resolution {
-      axis.push(output.minimum + point.to_double() * step)
-      let mut aggregate_grade = 0.0
-      for contribution in per_rule {
-        let grade = contribution.implied_grades[point]
-        aggregate_grade = match aggregation {
-          MaximumAggregation => or_max(aggregate_grade, grade)
-          ProbabilisticAggregation => or_probabilistic(aggregate_grade, grade)
-        }
-      }
-      aggregate_grades.push(aggregate_grade)
-      point = point + 1
+    if !has_firing {
+      return Err(NoFiredRule(output.name))
     }
-    match defuzzify(axis, aggregate_grades, defuzzification) {
-      Err(_) => return Err(NoFiredRule(output.name))
-      Ok(crisp_value) => {
-        for contribution in per_rule {
-          contributions.push(contribution)
-        }
-        outputs.push({
-          output_name: output.name,
-          axis,
-          aggregate_grades,
-          crisp_value,
-        })
+    base_axis.sort()
+    let axis = Array()
+    for x in base_axis {
+      if axis.length() == 0 || x > axis[axis.length() - 1] {
+        axis.push(x)
       }
     }
+    let aggregate_grades = Array::make(axis.length(), 0.0)
+    rule_index = 0
+    while rule_index < self.rules.length() {
+      match self.rules[rule_index].consequent {
+        Mamdani(output_name, set_name) if output_name == output.name => {
+          let set = match find_set(output, set_name) {
+            None => return Err(MissingConsequent(output.name, set_name))
+            Some(found) => found
+          }
+          let firing = activations[rule_index].weighted_grade
+          let grades = Array()
+          let mut point = 0
+          while point < axis.length() {
+            let membership = set.membership(axis[point])
+            let implied = match implication {
+              MinimumImplication => and_min(firing, membership)
+              ProductImplication => firing * membership
+            }
+            aggregate_grades[point] = match aggregation {
+              MaximumAggregation => or_max(aggregate_grades[point], implied)
+              ProbabilisticAggregation =>
+                or_probabilistic(aggregate_grades[point], implied)
+            }
+            if retain_trace {
+              grades.push(implied)
+            }
+            point = point + 1
+          }
+          if retain_trace {
+            contributions.push({
+              rule_index,
+              firing_strength: firing,
+              implied_grades: grades,
+            })
+          }
+        }
+        _ => ()
+      }
+      rule_index = rule_index + 1
+    }
+    let crisp_value = match defuzzify(axis, aggregate_grades, defuzzification) {
+      Err(ZeroArea) => return Err(NoMembershipArea)
+      Err(GradeOutOfRange) => return Err(ValueOutsideUnitInterval)
+      Err(_) => return Err(InvalidResolution)
+      Ok(value) => value
+    }
+    // Normal inference retains only crisp values, not every output curve.
+    outputs.push({
+      output_name: output.name,
+      axis: if retain_trace {
+        axis
+      } else {
+        []
+      },
+      aggregate_grades: if retain_trace {
+        aggregate_grades
+      } else {
+        []
+      },
+      crisp_value,
+    })
   }
   Ok({ outputs, contributions, })
+}
+
+///|
+// Include intrinsic support/peak/plateau landmarks of active consequents. The
+// requested uniform base grid remains intact; inactive rules cannot refine it.
+fn add_shape_knots(
+  axis : Array[Double],
+  shape : MembershipShape,
+  minimum : Double,
+  maximum : Double,
+) -> Unit {
+  let knots = match shape {
+    Triangle(a, b, c) => polygon_knots(a, b, b, c)
+    Trapezoid(a, b, c, d) => polygon_knots(a, b, c, d)
+    Singleton(x) => [x]
+    Gaussian(center, spread) => {
+      // Resolve a narrow bell locally instead of joining its peak to distant
+      // domain endpoints. Eight standard deviations leave only tiny tails.
+      let points = Array()
+      let mut offset = -8
+      while offset <= 8 {
+        points.push(center + offset.to_double() * spread)
+        offset = offset + 1
+      }
+      points
+    }
+    Sigmoid(_, center) => [center]
+    LeftShoulder(a, b) | RightShoulder(a, b) => [a, b]
+  }
+  for x in knots {
+    if finite(x) && x >= minimum && x <= maximum {
+      axis.push(x)
+    }
+  }
+}
+
+///|
+// A vertical side jumps from zero to one. Keep the exterior zero one
+// representable Double away, instead of spreading a ramp to the next grid point.
+fn polygon_knots(
+  a : Double,
+  b : Double,
+  c : Double,
+  d : Double,
+) -> Array[Double] {
+  let knots = [a, b, c, d]
+  if a == b {
+    knots.push(exterior_neighbor(a, false))
+  }
+  if c == d {
+    knots.push(exterior_neighbor(d, true))
+  }
+  knots
+}
+
+///|
+// IEEE-754 orders positive encodings by value, negative ones in reverse.
+// Treat both signed zeros alike. add_shape_knots filters infinities and clips.
+fn exterior_neighbor(x : Double, above : Bool) -> Double {
+  if x == 0.0 {
+    let smallest = 1L.reinterpret_as_double()
+    return if above { smallest } else { -smallest }
+  }
+  let bits = x.reinterpret_as_int64()
+  if (x > 0.0) == above {
+    (bits + 1L).reinterpret_as_double()
+  } else {
+    (bits - 1L).reinterpret_as_double()
+  }
+}
+
+///|
+// A uniform grid must include the exact requested endpoints and be representable
+// as strictly increasing Doubles. Reject precision collapse before evaluation.
+fn uniform_axis(
+  minimum : Double,
+  maximum : Double,
+  resolution : Int32,
+) -> Result[Array[Double], FuzzyError] {
+  if !finite(minimum) ||
+    !finite(maximum) ||
+    !finite(maximum - minimum) ||
+    minimum >= maximum {
+    return Err(EmptyDomain)
+  }
+  if resolution < 2 {
+    return Err(InvalidResolution)
+  }
+  let axis = Array()
+  let step = (maximum - minimum) / (resolution - 1).to_double()
+  let mut index = 0
+  while index < resolution {
+    let x = if index == 0 {
+      minimum
+    } else if index == resolution - 1 {
+      maximum
+    } else {
+      minimum + index.to_double() * step
+    }
+    if !finite(x) || x > maximum || (index > 0 && x <= axis[index - 1]) {
+      return Err(InvalidResolution)
+    }
+    axis.push(x)
+    index = index + 1
+  }
+  Ok(axis)
 }
 
 ///|
@@ -1154,32 +1261,19 @@ pub struct SampledCurve {
 }
 
 ///|
-/// Sample one fuzzy set over an inclusive interval using a uniform grid.
+/// Sample one fuzzy set over an inclusive interval using exactly resolution points.
+/// Endpoints are exact; a grid that collapses at Double precision is rejected.
 pub fn sample_set(
   set : FuzzySet,
   minimum : Double,
   maximum : Double,
   resolution : Int32,
 ) -> Result[SampledCurve, FuzzyError] {
-  if !finite(minimum) ||
-    !finite(maximum) ||
-    !finite(maximum - minimum) ||
-    minimum >= maximum {
-    return Err(EmptyDomain)
+  let axis = match uniform_axis(minimum, maximum, resolution) {
+    Err(error) => return Err(error)
+    Ok(axis) => axis
   }
-  if resolution < 2 {
-    return Err(InvalidResolution)
-  }
-  let axis = Array()
-  let grades = Array()
-  let step = (maximum - minimum) / (resolution - 1).to_double()
-  let mut index = 0
-  while index < resolution {
-    let x = minimum + index.to_double() * step
-    axis.push(x)
-    grades.push(set.membership(x))
-    index = index + 1
-  }
+  let grades = axis.map(x => set.membership(x))
   Ok({ axis, grades, })
 }
 
@@ -1570,12 +1664,15 @@ pub fn LinguisticVariable::partition_gaps(
     return Err(InvalidShape)
   }
   let gaps = Array()
-  let step = (self.maximum - self.minimum) / (resolution - 1).to_double()
+  let axis = match uniform_axis(self.minimum, self.maximum, resolution) {
+    Err(error) => return Err(error)
+    Ok(axis) => axis
+  }
   let mut gap_start = 0.0
   let mut gap_length = 0
   let mut index = 0
   while index < resolution {
-    let x = self.minimum + index.to_double() * step
+    let x = axis[index]
     let mut strongest = 0.0
     for set in self.sets {
       let grade = set.membership(x)
@@ -1589,7 +1686,11 @@ pub fn LinguisticVariable::partition_gaps(
       }
       gap_length = gap_length + 1
     } else if gap_length > 0 {
-      gaps.push({ start: gap_start, end: x - step, sample_count: gap_length, })
+      gaps.push({
+        start: gap_start,
+        end: axis[index - 1],
+        sample_count: gap_length,
+      })
       gap_length = 0
     }
     index = index + 1
@@ -1598,6 +1699,17 @@ pub fn LinguisticVariable::partition_gaps(
     gaps.push({ start: gap_start, end: self.maximum, sample_count: gap_length, })
   }
   Ok(gaps)
+}
+
+///|
+// Interpolate from the nearer endpoint. In particular, alpha=1 must return
+// the declared plateau exactly, not two rounded values on opposite sides.
+fn alpha_crossing(zero : Double, plateau : Double, alpha : Double) -> Double {
+  if alpha > 0.5 {
+    plateau + (1.0 - alpha) * (zero - plateau)
+  } else {
+    zero + alpha * (plateau - zero)
+  }
 }
 
 ///|
@@ -1620,12 +1732,14 @@ pub fn FuzzySet::alpha_cut(
   }
   let interval = match self.shape {
     Triangle(left, peak, right) =>
-      Some((left + alpha * (peak - left), right - alpha * (right - peak)))
+      Some(
+        (alpha_crossing(left, peak, alpha), alpha_crossing(right, peak, alpha)),
+      )
     Trapezoid(left, shoulder_left, shoulder_right, right) =>
       Some(
         (
-          left + alpha * (shoulder_left - left),
-          right - alpha * (right - shoulder_right),
+          alpha_crossing(left, shoulder_left, alpha),
+          alpha_crossing(right, shoulder_right, alpha),
         ),
       )
     Singleton(value) => if alpha <= 1.0 { Some((value, value)) } else { None }
@@ -1645,9 +1759,9 @@ pub fn FuzzySet::alpha_cut(
         }
       }
     LeftShoulder(plateau_end, zero_start) =>
-      Some((minimum, zero_start - alpha * (zero_start - plateau_end)))
+      Some((minimum, alpha_crossing(zero_start, plateau_end, alpha)))
     RightShoulder(zero_end, plateau_start) =>
-      Some((zero_end + alpha * (plateau_start - zero_end), maximum))
+      Some((alpha_crossing(zero_end, plateau_start, alpha), maximum))
   }
   match interval {
     None => Ok(None)
@@ -1744,6 +1858,12 @@ pub fn LinguisticVariable::denormalize(
 ) -> Result[Double, FuzzyError] {
   if !finite(normalized) || normalized < 0.0 || normalized > 1.0 {
     return Err(ValueOutsideUnitInterval)
+  }
+  if normalized == 0.0 {
+    return Ok(self.minimum)
+  }
+  if normalized == 1.0 {
+    return Ok(self.maximum)
   }
   Ok(self.minimum + normalized * (self.maximum - self.minimum))
 }
