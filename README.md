@@ -2,11 +2,13 @@
 
 MoonFuzzy 是面向 MoonBit 的模糊推理库原型：把连续数值、语言变量、隶属集合与 IF–THEN 规则组合起来，计算 Mamdani 或 Sugeno 输出。它处理的是模糊逻辑控制，不是 fuzzy string matching（文本模糊搜索）。
 
+> **0.1.4 · 复现说明修正**：更正上版文档中的 `moon` 和 `moonrun` 版本号，CI 现在会核对工具链、安装命令和发布链接。推理实现和公开 API 与 0.1.3 相同。
+
 > **0.1.3 · 数值边界与推理一致性**：修复概率和在满激活时的舍入误差、微小补集与分类歧义丢失、闭截集边界和采样节点插值。最大值平台不再因为局部补点较密而偏向一侧。
 
 > **0.1.2 · Mamdani 采样修复**：当规则已激活时，推理器会在基础网格上补入后件的关键点。对于输出域 `[0,10]` 内完全激活的三角形 `(0,5,10)`，即使 `resolution=2`，质心也是 `5`。0.1.1 在这个例子中会误报 `NoFiredRule`。
 
-[Release](https://github.com/Cx330cnn/moonfuzzy/releases/tag/0.1.3) · [MoonCakes 中文文档](https://mooncakes.io/docs/Cx330cnn/moonfuzzy) · [CI](https://github.com/Cx330cnn/moonfuzzy/actions/workflows/moonbit.yml)
+[Release](https://github.com/Cx330cnn/moonfuzzy/releases/tag/0.1.4) · [MoonCakes 中文文档](https://mooncakes.io/docs/Cx330cnn/moonfuzzy) · [CI](https://github.com/Cx330cnn/moonfuzzy/actions/workflows/moonbit.yml)
 
 ## 适用场景与用户
 
@@ -42,7 +44,7 @@ MoonFuzzy 是面向 MoonBit 的模糊推理库原型：把连续数值、语言�
 
 ## 本地运行
 
-本版在本地验证并在 CI 中固定了官方工具链 `1.0.0-rc3+59b6157b9`（`moonc v1.0.0-rc3+59b6157b9`，`moon/moonrun 0.1.30261218`）。Unix 安装：`curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash -s -- '1.0.0-rc3+59b6157b9'`。Windows 使用官方安装脚本并指定同一版本。已验证 WASM、wasm-gc 和 JS（JS 需要 Node.js）。在仓库根目录运行：
+本版在本地验证并在 CI 中固定了官方工具链 `1.0.0-rc3+59b6157b9`（`moonc v1.0.0-rc3+59b6157b9`，`moon/moonrun 0.1.20261218`）。Unix 安装：`curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash -s -- '1.0.0-rc3+59b6157b9'`。Windows 使用官方安装脚本并指定同一版本。已验证 WASM、wasm-gc 和 JS（JS 需要 Node.js）。在仓库根目录运行：
 
 ```sh
 moon info
@@ -58,13 +60,13 @@ moon run --target wasm cmd/main
 
 **使用本地源码**：先在独立目录运行 `moon new fuzzy-consumer`，使用下方同一模块依赖和包导入，在消费者根目录创建 `moon.work`，内容为 `members = [".", "../MoonFuzzy",]`（相对路径按实际位置调整）。工作区用本地模块覆盖同名注册表模块；用下面的示例和命令检查、构建并运行。如需验证注册表安装，请使用没有工作区覆盖的新目录。
 
-**从 MoonCakes 安装 0.1.3**：不创建上述 `moon.work`。
+**从 MoonCakes 安装 0.1.4**：不创建上述 `moon.work`。
 
-创建独立目录，运行 `moon new fuzzy-consumer` 并进入该目录，再运行 `moon add Cx330cnn/moonfuzzy@0.1.3`。模块名为 `Cx330cnn/moonfuzzy`，版本固定为 `0.1.3`。也可在消费者的 `moon.mod` 中固定依赖：
+创建独立目录，运行 `moon new fuzzy-consumer` 并进入该目录，再运行 `moon add Cx330cnn/moonfuzzy@0.1.4`。模块名为 `Cx330cnn/moonfuzzy`，版本固定为 `0.1.4`。也可在消费者的 `moon.mod` 中固定依赖：
 
 ```moonbit
 import {
-  "Cx330cnn/moonfuzzy@0.1.3"
+  "Cx330cnn/moonfuzzy@0.1.4"
 }
 ```
 

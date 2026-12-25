@@ -31,6 +31,22 @@ jobs:
         run: |
           moon version --all
           moonc -v | grep -F 'v1.0.0-rc3+59b6157b9'
+      - name: Verify documented toolchain and package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          versions="$(moon version --all | tr -d '\r')"
+          cli="$(awk '$1 == "moon" {print $2}' <<< "$versions")"
+          runner="$(awk '$1 == "moonrun" {print $2}' <<< "$versions")"
+          release="$(awk -F'"' '/^version = / {print $2}' moon.mod)"
+          test -n "$cli"
+          test -n "$release"
+          test "$cli" = "$runner"
+          grep -Fq "\`moon/moonrun $cli\`" README.md
+          grep -Fq "\`moonc v$MOONBIT_INSTALL_VERSION\`" README.md
+          grep -Fq "\`moon add Cx330cnn/moonfuzzy@$release\`" README.md
+          grep -Fq "https://github.com/Cx330cnn/moonfuzzy/releases/tag/$release)" README.md
+          printf 'README matches CLI %s and package %s\n' "$cli" "$release"
       - name: Resolve dependencies
         run: moon update
       - name: Check formatting and public interface
