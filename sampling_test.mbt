@@ -423,3 +423,71 @@ test "alpha-cut: shoulders include their declared plateau endpoints exactly" {
   assert_eq(left.alpha_cut(1.0, -1.0, 1.0).unwrap(), Some((-1.0, 0.1)))
   assert_eq(right.alpha_cut(1.0, -1.0, 1.0).unwrap(), Some((0.1, 1.0)))
 }
+
+///|
+test "a single isolated peak cannot acquire the support of its entire domain" {
+  for q in [0.0, 2.0, 4.2, 10.0] {
+    for
+      s in [
+        @moonfuzzy.singleton("pt", q).unwrap(),
+        @moonfuzzy.gaussian("g", q, 1.0e-30).unwrap(),
+      ] {
+      let m = sampling_model(s, 0.0, 10.0)
+      for n in [2, 3, 17, 100] {
+        near(m.infer_mamdani([1.0], n).unwrap()[0], q)
+        near(
+          m
+          .infer_mamdani_with(
+            [1.0],
+            n,
+            @moonfuzzy.product_implication(),
+            @moonfuzzy.probabilistic_aggregation(),
+            @moonfuzzy.Bisector,
+          )
+          .unwrap()[0],
+          q,
+        )
+      }
+    }
+  }
+}
+
+///|
+test "remote zero tails do not lever a Gaussian centroid away from its center" {
+  for sign in [-1.0, 1.0] {
+    let center = 10.0 * sign
+    let s = @moonfuzzy.gaussian("g", center, 0.01).unwrap()
+    let m = sampling_model(
+      s,
+      if sign > 0.0 {
+        0.0
+      } else {
+        -1.0e9
+      },
+      if sign > 0.0 {
+        1.0e9
+      } else {
+        0.0
+      },
+    )
+    for n in [2, 3, 17, 100] {
+      near(m.infer_mamdani([1.0], n).unwrap()[0], center)
+    }
+  }
+}
+
+///|
+test "steep logistic transitions do not become ramps across the domain" {
+  // At this slope the difference from a width-one rectangle is O(1/slope^2)
+  // in first moment; both transition directions must have the expected center.
+  for slope in [1.0e6, 1.0e40] {
+    for (s, c, expected) in [(slope, 9.0, 9.5), (-slope, 1.0, 0.5)] {
+      let m = sampling_model(@moonfuzzy.sigmoid("s", s, c).unwrap(), 0.0, 10.0)
+      for n in [2, 3, 17, 100] {
+        assert_true(
+          (m.infer_mamdani([1.0], n).unwrap()[0] - expected).abs() < 1.0e-9,
+        )
+      }
+    }
+  }
+}

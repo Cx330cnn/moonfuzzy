@@ -141,10 +141,10 @@ pub fn FuzzySet::membership(self : FuzzySet, value : Double) -> Double {
       }
     Singleton(x) => if value == x { 1.0 } else { 0.0 }
     Gaussian(center, spread) => {
-      let z = (value - center) / spread
+      let z = gaussian_z(value, center, spread)
       @math.exp(-0.5 * z * z)
     }
-    Sigmoid(slope, center) => logistic(slope * (value - center))
+    Sigmoid(slope, center) => logistic(sigmoid_z(value, center, slope))
     LeftShoulder(plateau_end, zero_start) =>
       if value <= plateau_end {
         1.0
@@ -165,6 +165,28 @@ pub fn FuzzySet::membership(self : FuzzySet, value : Double) -> Double {
 }
 
 ///|
+// A finite pair can have an unrepresentable difference. Scale the two
+// terms separately only in that case, retaining ordinary close differences.
+fn gaussian_z(x : Double, center : Double, spread : Double) -> Double {
+  let d = x - center
+  if finite(d) {
+    d / spread
+  } else {
+    x / spread - center / spread
+  }
+}
+
+///|
+fn sigmoid_z(x : Double, center : Double, slope : Double) -> Double {
+  let d = x - center
+  if finite(d) {
+    d * slope
+  } else {
+    x * slope - center * slope
+  }
+}
+
+///|
 fn logistic(z : Double) -> Double {
   if z >= 0.0 {
     1.0 / (1.0 + @math.exp(-z))
@@ -178,9 +200,9 @@ fn logistic(z : Double) -> Double {
 // Evaluate small complements directly instead of subtracting a rounded 1.
 fn FuzzySet::complement(self : FuzzySet, x : Double) -> Double {
   match self.shape {
-    Sigmoid(slope, center) => logistic(-slope * (x - center))
+    Sigmoid(slope, center) => logistic(-sigmoid_z(x, center, slope))
     Gaussian(center, spread) => {
-      let z = (x - center) / spread
+      let z = gaussian_z(x, center, spread)
       -@math.expm1(-0.5 * z * z)
     }
     Triangle(a, b, _) if x > a && x < b => (b - x) / (b - a)
@@ -391,56 +413,55 @@ fn evaluate_antecedent(
   values : Array[Double],
   connective : Connective,
 ) -> Result[Double, FuzzyError] {
-  evaluate_polarity(node, variables, values, connective, false)
-}
-
-///|
-// Carry negation to the leaves by De Morgan duality, including nested NOT.
-fn evaluate_polarity(
-  node : Antecedent,
-  variables : Array[LinguisticVariable],
-  values : Array[Double],
-  connective : Connective,
-  inverted : Bool,
-) -> Result[Double, FuzzyError] {
-  match node {
-    Is(variable_name, set_name) =>
-      match find_variable(variables, variable_name) {
-        None => Err(MissingInput(variable_name))
-        Some(index) =>
-          match find_set(variables[index], set_name) {
-            None => Err(MissingSet(variable_name, set_name))
-            Some(set) =>
-              Ok(
-                if inverted {
-                  set.complement(values[index])
-                } else {
-                  set.membership(values[index])
-                },
+  // Post-order evaluation avoids exhausting the host call stack on long
+  // chains. Negations still travel to the leaves through De Morgan duality.
+  let todo = [(node, false, false)]
+  let results : Array[Double] = []
+  while !todo.is_empty() {
+    let (current, inverted, reduce) = todo.pop().unwrap()
+    match current {
+      Is(name, label) => {
+        let i = match find_variable(variables, name) {
+          None => return Err(MissingInput(name))
+          Some(i) => i
+        }
+        let set = match find_set(variables[i], label) {
+          None => return Err(MissingSet(name, label))
+          Some(set) => set
+        }
+        results.push(
+          if inverted {
+            set.complement(values[i])
+          } else {
+            set.membership(values[i])
+          },
+        )
+      }
+      Not(child) => todo.push((child, !inverted, false))
+      And(left, right) | Or(left, right) =>
+        if reduce {
+          let b = results.pop().unwrap()
+          let a = results.pop().unwrap()
+          results.push(
+            if inverted && connective is Maximum {
+              and_min(a, b)
+            } else {
+              combine_grade(
+                a,
+                b,
+                connective,
+                (current is And(_, _)) != inverted,
               )
-          }
-      }
-    Not(child) =>
-      evaluate_polarity(child, variables, values, connective, !inverted)
-    And(left, right) | Or(left, right) => {
-      let a = match
-        evaluate_polarity(left, variables, values, connective, inverted) {
-        Err(error) => return Err(error)
-        Ok(v) => v
-      }
-      let b = match
-        evaluate_polarity(right, variables, values, connective, inverted) {
-        Err(error) => return Err(error)
-        Ok(v) => v
-      }
-      // The Maximum policy uses maximum for both operators.
-      if inverted && connective is Maximum {
-        Ok(and_min(a, b))
-      } else {
-        Ok(combine_grade(a, b, connective, (node is And(_, _)) != inverted))
-      }
+            },
+          )
+        } else {
+          todo.push((current, inverted, true))
+          todo.push((right, inverted, false))
+          todo.push((left, inverted, false))
+        }
     }
   }
+  Ok(results[0])
 }
 
 ///|
@@ -554,6 +575,7 @@ fn OutputTerm::implied(
   self : OutputTerm,
   x : Double,
   implication : Implication,
+  unit : Double,
 ) -> Double {
   if self.omit || self.firing == 0.0 {
     return 0.0
@@ -563,7 +585,7 @@ fn OutputTerm::implied(
     MinimumImplication =>
       match self.plateau {
         Some((lo, hi)) if x >= lo && x <= hi => self.firing
-        _ => and_min(self.firing, grade)
+        _ => clipped_height(self.firing, grade, unit)
       }
     ProductImplication => self.firing * grade
   }
@@ -599,7 +621,30 @@ fn System::mamdani_evaluate(
       Err(error) => return Err(error)
       Ok(axis) => axis
     }
-    let mut has_firing = false
+    // Lift a whole output together, never a single rule. When the largest
+    // firing is below 1e-290, even summing Int32.MAX such terms leaves the
+    // cross-products of the probability union far below one rounding bit.
+    let mut peak = 0.0
+    for i, r in self.rules {
+      if r.consequent is Mamdani(name, _) && name == output.name {
+        peak = or_max(peak, activations[i].weighted_grade)
+      }
+    }
+    let tiny = peak < 1.0e-290
+    if tiny {
+      peak = 0.0
+      for i, r in self.rules {
+        if r.consequent is Mamdani(name, _) && name == output.name {
+          peak = or_max(peak, relative_strength(activations[i], r.weight, true))
+        }
+      }
+    }
+    if peak == 0.0 {
+      return Err(NoFiredRule(output.name))
+    }
+    // Lifted strength units are 1e-330. Normalize the maximum to 1e-30;
+    // the physical unit can round to zero only if every trace grade does.
+    let unit = if tiny { peak * 1.0e-300 } else { 1.0 }
     let peaks = Array()
     let terms = Array()
     let mut rule_index = 0
@@ -610,9 +655,25 @@ fn System::mamdani_evaluate(
             None => return Err(MissingConsequent(output.name, set_name))
             Some(found) => found
           }
-          let firing = activations[rule_index].weighted_grade
+          let actual = activations[rule_index].weighted_grade
+          let firing = if tiny {
+            relative_strength(
+              activations[rule_index],
+              self.rules[rule_index].weight,
+              true,
+            ) /
+            peak *
+            1.0e-30
+          } else {
+            actual
+          }
+          let level = if firing > 0.0 && actual == 0.0 {
+            1L.reinterpret_as_double()
+          } else {
+            actual
+          }
           let plateau = maximum_interval(
-            set, output, firing, implication, defuzzification,
+            set, output, level, implication, defuzzification,
           )
           // An isolated vertical contact has no interior mass for area methods.
           let contact = match set.shape {
@@ -622,7 +683,6 @@ fn System::mamdani_evaluate(
           }
           let mut top = None
           if firing > 0.0 {
-            has_firing = true
             add_shape_knots(
               base_axis,
               set.shape,
@@ -631,7 +691,7 @@ fn System::mamdani_evaluate(
             )
             if defuzzification is MeanOfMaximum {
               let peak = consequent_peak(
-                set, output, firing, implication, plateau,
+                set, output, firing, implication, plateau, unit,
               )
               if peak.height > 0.0 {
                 top = Some((peak.lo, peak.hi))
@@ -653,7 +713,7 @@ fn System::mamdani_evaluate(
           if retain_trace {
             contributions.push({
               rule_index,
-              firing_strength: firing,
+              firing_strength: actual,
               implied_grades: grades,
             })
           }
@@ -661,9 +721,6 @@ fn System::mamdani_evaluate(
         _ => ()
       }
       rule_index = rule_index + 1
-    }
-    if !has_firing {
-      return Err(NoFiredRule(output.name))
     }
     base_axis.sort()
     let axis = Array()
@@ -693,9 +750,9 @@ fn System::mamdani_evaluate(
       column.clear()
       losses.clear()
       for term in terms {
-        let implied = term.implied(x, implication)
+        let implied = term.implied(x, implication, unit)
         if retain_trace {
-          term.grades.push(implied)
+          term.grades.push(implied * unit)
         }
         match aggregation {
           MaximumAggregation => grade = or_max(grade, implied)
@@ -752,6 +809,11 @@ fn System::mamdani_evaluate(
       Err(_) => return Err(InvalidResolution)
       Ok(value) => value
     }
+    if retain_trace && tiny {
+      for i in 0..<aggregate_grades.length() {
+        aggregate_grades[i] = aggregate_grades[i] * unit
+      }
+    }
     // Normal inference retains only crisp values, not every output curve.
     outputs.push({
       output_name: output.name,
@@ -783,19 +845,33 @@ fn add_shape_knots(
   let knots = match shape {
     Triangle(a, b, c) => polygon_knots(a, b, b, c)
     Trapezoid(a, b, c, d) => polygon_knots(a, b, c, d)
-    Singleton(x) => [x]
-    Gaussian(center, spread) => {
-      // Resolve a narrow bell locally instead of joining its peak to distant
-      // domain endpoints. Eight standard deviations leave only tiny tails.
-      let points = Array()
-      let mut offset = -8
-      while offset <= 8 {
-        points.push(center + offset.to_double() * spread)
-        offset = offset + 1
+    Singleton(x) => polygon_knots(x, x, x, x)
+    Gaussian(center, _) | Sigmoid(_, center) => {
+      // Do not connect a nonzero tail to a distant domain endpoint: even
+      // a grade near 1e-14 can dominate a first moment across a wide gap.
+      // Walk to the rounded asymptotes; bound the number of extra knots.
+      let points = [center]
+      let step = match shape {
+        Gaussian(_, sigma) => sigma
+        Sigmoid(slope, _) => 1.0 / slope.abs()
+        _ => 0.0
+      }
+      if center + step == center || center - step == center {
+        points.push(exterior_neighbor(center, false))
+        points.push(exterior_neighbor(center, true))
+      }
+      let mut i = 1
+      while i <= 1024 {
+        let distance = step * i.to_double()
+        points.push(center - distance)
+        points.push(center + distance)
+        if i >= 40 && shape is Gaussian(_, _) {
+          break
+        }
+        i = if i < 8 { i + 1 } else { i * 2 }
       }
       points
     }
-    Sigmoid(_, center) => [center]
     LeftShoulder(a, b) | RightShoulder(a, b) => [a, b]
   }
   for x in knots {
@@ -843,10 +919,21 @@ priv struct PeakRegion {
 fn FuzzySet::log_complement(self : FuzzySet, x : Double) -> Double {
   match self.shape {
     Sigmoid(slope, center) => {
-      let z = slope * (x - center)
+      let z = sigmoid_z(x, center, slope)
       -z - @math.ln_1p(@math.exp(-z))
     }
     _ => @math.ln(self.complement(x))
+  }
+}
+
+///|
+fn clipped_height(firing : Double, grade : Double, unit : Double) -> Double {
+  if grade == 0.0 {
+    0.0
+  } else if unit == 0.0 {
+    firing
+  } else {
+    and_min(firing, grade / unit)
   }
 }
 
@@ -857,6 +944,7 @@ fn consequent_peak(
   firing : Double,
   implication : Implication,
   cut : (Double, Double)?,
+  unit : Double,
 ) -> PeakRegion {
   // An attained height has zero deficit, i.e. log(0) = -infinity.
   let exact = -1.0 / 0.0
@@ -881,7 +969,7 @@ fn consequent_peak(
   }
   let grade = set.membership(x)
   let height = match implication {
-    MinimumImplication => and_min(firing, grade)
+    MinimumImplication => clipped_height(firing, grade, unit)
     ProductImplication => firing * grade
   }
   // A rounded 1 is not an attained 1 (e.g. a sigmoid tail). Compare
@@ -899,6 +987,7 @@ fn consequent_peak(
 // lengths. If they are all points, each distinct coordinate has one vote.
 fn region_mean(regions : Array[(Double, Double)]) -> Double {
   regions.sort_by((a, b) => a.0.compare(b.0))
+  let mut points = (0.0, 0.0)
   let mut span = 0.0
   let mut mean = 0.0
   let mut count = 0
@@ -922,10 +1011,15 @@ fn region_mean(regions : Array[(Double, Double)]) -> Double {
       span = span + width
     } else if span == 0.0 {
       count = count + 1
+      points = compensated_add(points, start)
       mean = mean + (start - mean) / count.to_double()
     }
   }
-  mean
+  if span == 0.0 && count > 0 && finite(points.0 + points.1) {
+    (points.0 + points.1) / count.to_double()
+  } else {
+    mean
+  }
 }
 
 ///|
@@ -1117,7 +1211,48 @@ fn linear_value(
   for i, value in values {
     sum = compensated_add(sum, coefficients[i] * value)
   }
-  sum.0 + sum.1
+  let value = sum.0 + sum.1
+  if finite(value) {
+    return value
+  }
+  // Recompute only on overflow. A finite affine result can be hidden by
+  // very large products of opposite signs or a large partial sum.
+  let mut magnitude = or_max(bias.abs(), 1.0)
+  for a in coefficients {
+    magnitude = or_max(magnitude, a.abs())
+  }
+  sum = (bias / magnitude, 0.0)
+  for i, x in values {
+    sum = compensated_add(sum, coefficients[i] / magnitude * x)
+  }
+  (sum.0 + sum.1) * magnitude
+}
+
+///|
+// Only used when *all* firing strengths for an output are tiny. Scaling
+// both factors before multiplying also preserves ratios below the lowest
+// subnormal. The public diagnostic values stay in the original units.
+fn relative_strength(a : RuleActivation, w : Double, tiny : Bool) -> Double {
+  if tiny {
+    a.antecedent_grade * 1.0e165 * (w * 1.0e165)
+  } else {
+    a.weighted_grade
+  }
+}
+
+///|
+// Keep an active term distinct from a rounded zero. Multiplying the
+// consequent first can recover a perfectly representable contribution.
+fn weighted_term(raw : Double, weight : Double, value : Double) -> Double {
+  if raw == 0.0 || weight == 0.0 {
+    return 0.0
+  }
+  let grade = raw * weight
+  if grade < 1.0e-290 && value.abs() > 1.0 {
+    raw * (weight * value)
+  } else {
+    grade * value
+  }
 }
 
 ///|
@@ -1140,17 +1275,39 @@ pub fn System::infer_sugeno(
         _ => ()
       }
     }
+    let tiny = peak < 1.0e-290
+    if tiny {
+      peak = 0.0
+      for i, r in self.rules {
+        match r.consequent {
+          SugenoConstant(name, _) | SugenoLinear(name, _, _) if name ==
+            output.name =>
+            peak = or_max(
+              peak,
+              relative_strength(activations[i], r.weight, true),
+            )
+          _ => ()
+        }
+      }
+    }
     if peak == 0.0 {
       return Err(NoFiredRule(output.name))
     }
-    // Rescale together before multiplying tiny strengths by the consequent.
-    // Preserve the strengths in activations and contribution diagnostics.
-    let scale = if peak < 1.0e-100 { peak } else { 1.0 }
+    let scale = if tiny || peak < 1.0e-100 { peak } else { 1.0 }
     let mut numerator = (0.0, 0.0)
     let mut denominator = (0.0, 0.0)
+    // Start in units of 2^-512 to keep a small constant from rounding
+    // to zero before division. Switch units only for very large values.
+    let mut unit = 7.458340731200207e-155
     for i, r in self.rules {
-      let weight = activations[i].weighted_grade / scale
-      if weight == 0.0 {
+      // Filter outputs before applying an output-specific scale.
+      match r.consequent {
+        SugenoConstant(name, _) | SugenoLinear(name, _, _) if name ==
+          output.name => ()
+        _ => continue
+      }
+      let weight = relative_strength(activations[i], r.weight, tiny) / scale
+      if activations[i].antecedent_grade == 0.0 || r.weight == 0.0 {
         continue
       }
       let value = match r.consequent {
@@ -1163,10 +1320,32 @@ pub fn System::infer_sugeno(
         }
         _ => continue
       }
-      numerator = compensated_add(numerator, weight * value)
+      if !finite(value) {
+        return Err(ValueOutsideDomain(output.name))
+      }
+      // Scaling by an exact power of two leaves headroom for all Int32
+      // rule counts and keeps the weighted mean finite even near MAX_VALUE.
+      if unit < 1.0 && value.abs() > 1.0e140 {
+        let factor = unit / 4294967296.0
+        numerator = (numerator.0 * factor, numerator.1 * factor)
+        unit = 4294967296.0
+      }
+      let term = if !tiny && activations[i].weighted_grade < 1.0e-290 {
+        weighted_term(activations[i].antecedent_grade, r.weight, value / unit) /
+        scale
+      } else {
+        weight * (value / unit)
+      }
+      numerator = compensated_add(numerator, term)
       denominator = compensated_add(denominator, weight)
     }
-    result.push((numerator.0 + numerator.1) / (denominator.0 + denominator.1))
+    let mean = (numerator.0 + numerator.1) /
+      (denominator.0 + denominator.1) *
+      unit
+    if !finite(mean) {
+      return Err(ValueOutsideDomain(output.name))
+    }
+    result.push(mean)
   }
   Ok(result)
 }
@@ -1450,22 +1629,38 @@ pub fn defuzzify(
   }
   // A common coordinate scale cancels in each method. Keep very small or
   // large first moments representable without changing the ordinary path.
-  let extent = or_max(axis[0].abs(), axis[axis.length() - 1].abs())
+  // Padded zero segments must not determine the scale of a local peak.
+  let mut first = 0
+  let mut last = axis.length() - 1
+  while grades[first] == 0.0 && grades[first + 1] == 0.0 {
+    first = first + 1
+  }
+  while grades[last] == 0.0 && grades[last - 1] == 0.0 {
+    last = last - 1
+  }
+  let extent = or_max(axis[first].abs(), axis[last].abs())
   let scale = if extent < 1.0e-100 || extent > 1.0e100 { extent } else { 1.0 }
-  let axis = if scale == 1.0 { axis } else { axis.map(x => x / scale) }
+
   match strategy {
     MeanOfMaximum => {
-      let mut sum = 0.0
+      let mut sum = (0.0, 0.0)
       let mut count = 0
-      let mut j = 0
-      while j < grades.length() {
+      for j in first..<(last + 1) {
         if grades[j] == maximum {
-          sum = sum + axis[j]
+          sum = compensated_add(sum, axis[j])
           count = count + 1
         }
-        j = j + 1
       }
-      Ok(sum / count.to_double() * scale)
+      if finite(sum.0 + sum.1) {
+        return Ok((sum.0 + sum.1) / count.to_double())
+      }
+      sum = (0.0, 0.0)
+      for j in first..<(last + 1) {
+        if grades[j] == maximum {
+          sum = compensated_add(sum, axis[j] / extent)
+        }
+      }
+      Ok((sum.0 + sum.1) / count.to_double() * extent)
     }
     SampledCentroid | Bisector => {
       // A positive common height factor does not change either abscissa.
@@ -1474,46 +1669,54 @@ pub fn defuzzify(
       } else {
         grades
       }
-      let mut total_area = 0.0
-      let mut moment = 0.0
-      let mut j = 1
-      while j < axis.length() {
-        let width = axis[j] - axis[j - 1]
+      let mut total_area = (0.0, 0.0)
+      let mut moment = (0.0, 0.0)
+      let mut j = first + 1
+      while j <= last {
+        let width = (axis[j] - axis[j - 1]) / scale
         let area = width * (grades[j - 1] + grades[j]) / 2.0
-        total_area = total_area + area
+        total_area = compensated_add(total_area, area)
         if area > 0.0 {
-          let center = axis[j - 1] +
+          let center = axis[j - 1] / scale +
             width *
             (grades[j - 1] + 2.0 * grades[j]) /
             (3.0 * (grades[j - 1] + grades[j]))
-          moment = moment + area * center
+          moment = compensated_add(moment, area * center)
         }
         j = j + 1
       }
+      let total_area = total_area.0 + total_area.1
       if total_area == 0.0 {
         return Err(ZeroArea)
       }
       match strategy {
-        SampledCentroid => Ok(moment / total_area * scale)
+        SampledCentroid => Ok((moment.0 + moment.1) / total_area * scale)
         Bisector => {
           let target = total_area / 2.0
-          let mut accumulated = 0.0
-          let mut k = 1
-          while k < axis.length() {
-            let width = axis[k] - axis[k - 1]
+          let mut accumulated = (0.0, 0.0)
+          let mut k = first + 1
+          while k <= last {
+            let width = (axis[k] - axis[k - 1]) / scale
             let area = width * (grades[k - 1] + grades[k]) / 2.0
-            if area > 0.0 && accumulated + area >= target {
+            let next = compensated_add(accumulated, area)
+            if area > 0.0 && next.0 + next.1 >= target {
+              if target > 0.0 && next.0 + next.1 == target {
+                return Ok(axis[k])
+              }
               let fraction = if target == 0.0 {
                 0.5
               } else {
-                (target - accumulated) / area
+                or_max(
+                  0.0,
+                  and_min(1.0, (target - accumulated.0 - accumulated.1) / area),
+                )
               }
-              return Ok((axis[k - 1] + fraction * width) * scale)
+              return Ok(axis[k - 1] + fraction * (axis[k] - axis[k - 1]))
             }
-            accumulated = accumulated + area
+            accumulated = next
             k = k + 1
           }
-          Ok(axis[axis.length() - 1] * scale)
+          Ok(axis[last])
         }
         MeanOfMaximum => Err(ZeroArea)
       }
@@ -1584,28 +1787,25 @@ fn validate_proposition(
   node : Antecedent,
   inputs : Array[LinguisticVariable],
 ) -> Result[Unit, FuzzyError] {
-  match node {
-    Is(variable_name, set_name) =>
-      match find_variable(inputs, variable_name) {
-        None => Err(MissingInput(variable_name))
-        Some(index) =>
-          match find_set(inputs[index], set_name) {
-            None => Err(MissingSet(variable_name, set_name))
-            Some(_) => Ok(())
-          }
+  let todo = [node]
+  while !todo.is_empty() {
+    match todo.pop().unwrap() {
+      Is(name, label) =>
+        match find_variable(inputs, name) {
+          None => return Err(MissingInput(name))
+          Some(i) =>
+            if find_set(inputs[i], label) is None {
+              return Err(MissingSet(name, label))
+            }
+        }
+      Not(child) => todo.push(child)
+      And(left, right) | Or(left, right) => {
+        todo.push(right)
+        todo.push(left)
       }
-    Not(child) => validate_proposition(child, inputs)
-    And(left, right) =>
-      match validate_proposition(left, inputs) {
-        Err(error) => Err(error)
-        Ok(_) => validate_proposition(right, inputs)
-      }
-    Or(left, right) =>
-      match validate_proposition(left, inputs) {
-        Err(error) => Err(error)
-        Ok(_) => validate_proposition(right, inputs)
-      }
+    }
   }
+  Ok(())
 }
 
 ///|
@@ -1678,20 +1878,29 @@ pub fn SampledCurve::area(self : SampledCurve) -> Result[Double, SampleError] {
     Err(error) => return Err(error)
     Ok(_) => ()
   }
-  let mut total = 0.0
-  for index in 1..<self.axis.length() {
-    let width = self.axis[index] - self.axis[index - 1]
-    let height_sum = self.grades[index - 1] + self.grades[index]
-    // Halve large sums before multiplying; halving a tiny grade first
-    // could instead lose a representable area on a wide axis.
-    let area = if height_sum > 1.0 {
-      width * (height_sum * 0.5)
-    } else {
-      width * height_sum * 0.5
-    }
-    total = total + area
+  let span = self.axis[self.axis.length() - 1] - self.axis[0]
+  let unit = if span < 1.0e-100 || (finite(span) && span > 1.0e100) {
+    span
+  } else {
+    1.0
   }
-  Ok(total)
+  let mut peak = 0.0
+  for g in self.grades {
+    peak = or_max(peak, g)
+  }
+  let height = if peak > 0.0 && peak < 1.0e-100 { peak } else { 1.0 }
+  let mut total = (0.0, 0.0)
+  for index in 1..<self.axis.length() {
+    let width = (self.axis[index] - self.axis[index - 1]) / unit
+    let average = (self.grades[index - 1] + self.grades[index]) / height * 0.5
+    total = compensated_add(total, width * average)
+  }
+  let area = (total.0 + total.1) * unit * height
+  if finite(area) {
+    Ok(area)
+  } else {
+    Err(NonIncreasingAxis)
+  }
 }
 
 ///|
@@ -1927,53 +2136,38 @@ pub fn System::sugeno_contributions(
   let mut index = 0
   while index < self.rules.length() {
     let current_rule = self.rules[index]
-    match current_rule.consequent {
-      SugenoConstant(name, value) if name == output_name => {
-        let grade = match
-          evaluate_antecedent(
-            current_rule.antecedent,
-            self.inputs,
-            values,
-            self.connective,
-          ) {
-          Err(error) => return Err(error)
-          Ok(value) => value * current_rule.weight
-        }
-        contributions.push({
-          rule_index: index,
-          firing_strength: grade,
-          consequent_value: value,
-          weighted_value: grade * value,
-        })
-      }
+    let output = match current_rule.consequent {
+      SugenoConstant(name, value) if name == output_name => value
       SugenoLinear(name, bias, coefficients) if name == output_name => {
         if coefficients.length() != values.length() {
           return Err(CoefficientCount(output_name))
         }
-        let output = linear_value(bias, coefficients, values)
-        let grade = match
-          evaluate_antecedent(
-            current_rule.antecedent,
-            self.inputs,
-            values,
-            self.connective,
-          ) {
-          Err(error) => return Err(error)
-          Ok(value) => value * current_rule.weight
-        }
-        contributions.push({
-          rule_index: index,
-          firing_strength: grade,
-          consequent_value: output,
-          weighted_value: if grade == 0.0 {
-            0.0
-          } else {
-            grade * output
-          },
-        })
+        linear_value(bias, coefficients, values)
       }
-      _ => ()
+      _ => {
+        index = index + 1
+        continue
+      }
     }
+    let raw = match
+      evaluate_antecedent(
+        current_rule.antecedent,
+        self.inputs,
+        values,
+        self.connective,
+      ) {
+      Err(error) => return Err(error)
+      Ok(value) => value
+    }
+    if raw > 0.0 && current_rule.weight > 0.0 && !finite(output) {
+      return Err(ValueOutsideDomain(output_name))
+    }
+    contributions.push({
+      rule_index: index,
+      firing_strength: raw * current_rule.weight,
+      consequent_value: output,
+      weighted_value: weighted_term(raw, current_rule.weight, output),
+    })
     index = index + 1
   }
   Ok(contributions)
@@ -2152,14 +2346,26 @@ pub fn FuzzySet::alpha_cut(
       )
     Singleton(value) => if alpha <= 1.0 { Some((value, value)) } else { None }
     Gaussian(center, spread) => {
-      let radius = spread * @math.pow(-2.0 * @math.ln(alpha), 0.5)
-      Some((center - radius, center + radius))
+      let factor = @math.pow(-2.0 * @math.ln(alpha), 0.5)
+      let radius = spread * factor
+      if finite(radius) {
+        Some((center - radius, center + radius))
+      } else {
+        let half = spread * 0.5 * factor
+        Some(((center * 0.5 - half) * 2.0, (center * 0.5 + half) * 2.0))
+      }
     }
     Sigmoid(slope, center) =>
       if alpha == 1.0 {
         None
       } else {
-        let crossing = center + (@math.ln(alpha) - @math.ln_1p(-alpha)) / slope
+        let logit = @math.ln(alpha) - @math.ln_1p(-alpha)
+        let offset = logit / slope
+        let crossing = if finite(offset) {
+          center + offset
+        } else {
+          (center * 0.5 + logit * 0.5 / slope) * 2.0
+        }
         if slope > 0.0 {
           Some((crossing, maximum))
         } else {
@@ -2174,22 +2380,25 @@ pub fn FuzzySet::alpha_cut(
   match interval {
     None => Ok(None)
     Some((start, end)) => {
-      // At a clipped linear contact, compare in grade space. Reconstructing
-      // the coordinate can put the crossing on the wrong side of zero.
-      if alpha < 1.0 && (start >= maximum || end <= minimum) {
-        match self.shape {
-          Triangle(_, _, _)
-          | Trapezoid(_, _, _, _)
-          | LeftShoulder(_, _)
-          | RightShoulder(_, _) => {
-            let edge = if start >= maximum { maximum } else { minimum }
-            return if self.membership(edge) >= alpha {
-              Ok(Some((edge, edge)))
-            } else {
-              Ok(None)
-            }
-          }
-          _ => ()
+      // Compare a clipped peak in grade space before relying on an inverse
+      // rounded through a different expression. Full-height cuts retain their
+      // exact geometric definition even when a tail rounds to one.
+      if alpha < 1.0 {
+        let edge = match self.shape {
+          Sigmoid(slope, _) => if slope > 0.0 { maximum } else { minimum }
+          LeftShoulder(_, _) => minimum
+          RightShoulder(_, _) => maximum
+          Triangle(_, p, _)
+          | Trapezoid(_, p, _, _)
+          | Gaussian(p, _)
+          | Singleton(p) => and_min(maximum, or_max(minimum, p))
+        }
+        let attainable = self.membership(edge)
+        if attainable < alpha {
+          return Ok(None)
+        }
+        if start >= maximum || end <= minimum {
+          return Ok(Some((edge, edge)))
         }
       }
       let clipped_start = if start < minimum { minimum } else { start }
