@@ -539,6 +539,37 @@ pub fn System::infer_mamdani_trace(
 }
 
 ///|
+// Prepare once in rule order. Only diagnostics keep all per-rule curves.
+priv struct OutputTerm {
+  set : FuzzySet
+  firing : Double
+  plateau : (Double, Double)?
+  top : (Double, Double)?
+  omit : Bool
+  grades : Array[Double]
+}
+
+///|
+fn OutputTerm::implied(
+  self : OutputTerm,
+  x : Double,
+  implication : Implication,
+) -> Double {
+  if self.omit || self.firing == 0.0 {
+    return 0.0
+  }
+  let grade = self.set.membership(x)
+  match implication {
+    MinimumImplication =>
+      match self.plateau {
+        Some((lo, hi)) if x >= lo && x <= hi => self.firing
+        _ => and_min(self.firing, grade)
+      }
+    ProductImplication => self.firing * grade
+  }
+}
+
+///|
 // One engine for normal inference and diagnostics. Evaluate antecedents once;
 // positive activation and positive sampled area are distinct conditions.
 fn System::mamdani_evaluate(
@@ -569,6 +600,8 @@ fn System::mamdani_evaluate(
       Ok(axis) => axis
     }
     let mut has_firing = false
+    let peaks = Array()
+    let terms = Array()
     let mut rule_index = 0
     while rule_index < self.rules.length() {
       match self.rules[rule_index].consequent {
@@ -577,7 +610,18 @@ fn System::mamdani_evaluate(
             None => return Err(MissingConsequent(output.name, set_name))
             Some(found) => found
           }
-          if activations[rule_index].weighted_grade > 0.0 {
+          let firing = activations[rule_index].weighted_grade
+          let plateau = maximum_interval(
+            set, output, firing, implication, defuzzification,
+          )
+          // An isolated vertical contact has no interior mass for area methods.
+          let contact = match set.shape {
+            Triangle(a, _, d) | Trapezoid(a, _, _, d) =>
+              a >= output.maximum || d <= output.minimum
+            _ => false
+          }
+          let mut top = None
+          if firing > 0.0 {
             has_firing = true
             add_shape_knots(
               base_axis,
@@ -585,21 +629,33 @@ fn System::mamdani_evaluate(
               output.minimum,
               output.maximum,
             )
-            // A clipped peak has nonzero length even on a two-point grid.
-            match
-              maximum_interval(
-                set,
-                output,
-                activations[rule_index].weighted_grade,
-                implication,
-                defuzzification,
-              ) {
-              Some((lo, hi)) => {
-                base_axis.push(lo)
-                base_axis.push(hi)
+            if defuzzification is MeanOfMaximum {
+              let peak = consequent_peak(
+                set, output, firing, implication, plateau,
+              )
+              if peak.height > 0.0 {
+                top = Some((peak.lo, peak.hi))
+                peaks.push(peak)
+                base_axis.push(peak.lo)
+                base_axis.push(peak.hi)
               }
-              None => ()
             }
+          }
+          let grades = Array()
+          terms.push({
+            set,
+            firing,
+            plateau,
+            top,
+            omit: contact && !(defuzzification is MeanOfMaximum),
+            grades,
+          })
+          if retain_trace {
+            contributions.push({
+              rule_index,
+              firing_strength: firing,
+              implied_grades: grades,
+            })
           }
         }
         _ => ()
@@ -617,67 +673,80 @@ fn System::mamdani_evaluate(
       }
     }
     let aggregate_grades = Array::make(axis.length(), 0.0)
-    rule_index = 0
-    while rule_index < self.rules.length() {
-      match self.rules[rule_index].consequent {
-        Mamdani(output_name, set_name) if output_name == output.name => {
-          let set = match find_set(output, set_name) {
-            None => return Err(MissingConsequent(output.name, set_name))
-            Some(found) => found
-          }
-          let firing = activations[rule_index].weighted_grade
-          // An isolated vertical contact with the closed domain has no
-          // interior area. Never turn a rounding-sized exterior step into mass.
-          let contact = match set.shape {
-            Triangle(a, _, d) | Trapezoid(a, _, _, d) =>
-              a >= output.maximum || d <= output.minimum
-            _ => false
-          }
-          let plateau = maximum_interval(
-            set, output, firing, implication, defuzzification,
-          )
-          let omit = contact && !(defuzzification is MeanOfMaximum)
-          let grades = Array()
-          let mut point = 0
-          while point < axis.length() {
-            let membership = if omit {
-              0.0
-            } else {
-              set.membership(axis[point])
-            }
-            let implied = match implication {
-              MinimumImplication =>
-                match plateau {
-                  Some((lo, hi)) if axis[point] >= lo && axis[point] <= hi =>
-                    firing
-                  _ => and_min(firing, membership)
-                }
-              ProductImplication => firing * membership
-            }
-            aggregate_grades[point] = match aggregation {
-              MaximumAggregation => or_max(aggregate_grades[point], implied)
-              ProbabilisticAggregation =>
-                or_probabilistic(aggregate_grades[point], implied)
-            }
-            if retain_trace {
-              grades.push(implied)
-            }
-            point = point + 1
-          }
-          if retain_trace {
-            contributions.push({
-              rule_index,
-              firing_strength: firing,
-              implied_grades: grades,
-            })
-          }
+    // Only a non-saturating, multi-rule probability union needs sampled
+    // maximization. Keep its complement to distinguish rounded unit grades.
+    let sampled_union = defuzzification is MeanOfMaximum &&
+      aggregation is ProbabilisticAggregation &&
+      peaks.length() > 1 &&
+      !peaks.iter().any(p => p.height == 1.0 && p.log_loss.is_inf())
+    let samples = Array()
+    // S(a,b) = 1 - (1-a)(1-b) is associative over reals but not in
+    // floating point. Reduce each column in a canonical order, not rule
+    // order: one rounding bit can otherwise pick a different winning peak.
+    let column = Array()
+    let losses = Array()
+    for point in 0..<axis.length() {
+      let x = axis[point]
+      let mut grade = 0.0
+      let mut lo = output.minimum
+      let mut hi = output.maximum
+      column.clear()
+      losses.clear()
+      for term in terms {
+        let implied = term.implied(x, implication)
+        if retain_trace {
+          term.grades.push(implied)
         }
-        _ => ()
+        match aggregation {
+          MaximumAggregation => grade = or_max(grade, implied)
+          ProbabilisticAggregation =>
+            if implied > 0.0 {
+              column.push(implied)
+              if sampled_union {
+                // A common top maximizes all positive factors at once.
+                // An empty intersection signals a potential interior peak.
+                if term.top is Some((a, b)) {
+                  lo = or_max(lo, a)
+                  hi = and_min(hi, b)
+                } else {
+                  lo = output.maximum
+                  hi = output.minimum
+                }
+                losses.push(
+                  if implied == 1.0 {
+                    term.set.log_complement(x)
+                  } else {
+                    @math.ln_1p(-implied)
+                  },
+                )
+              }
+            }
+        }
       }
-      rule_index = rule_index + 1
+      if aggregation is ProbabilisticAggregation {
+        if column.length() > 2 {
+          column.sort()
+        }
+        for g in column {
+          grade = or_probabilistic(grade, g)
+        }
+        if sampled_union {
+          let mut log_loss = 0.0
+          if grade == 1.0 {
+            if losses.length() > 2 {
+              losses.sort()
+            }
+            for loss in losses {
+              log_loss = log_loss + loss
+            }
+          }
+          samples.push(UnionSample::{ log_loss, lo, hi, })
+        }
+      }
+      aggregate_grades[point] = grade
     }
     let crisp_value = match
-      controller_value(axis, aggregate_grades, defuzzification) {
+      controller_value(axis, aggregate_grades, defuzzification, peaks, samples) {
       Err(ZeroArea) => return Err(NoMembershipArea)
       Err(GradeOutOfRange) => return Err(ValueOutsideUnitInterval)
       Err(_) => return Err(InvalidResolution)
@@ -737,8 +806,8 @@ fn add_shape_knots(
 }
 
 ///|
-// The closed alpha-cut is exactly the plateau of min(firing, membership).
-// Only MOM needs the additional knots; preserve the sampled area strategies.
+// The closed cut describes where a rule reaches its firing strength.
+// Product implication scales the natural top instead of clipping it.
 fn maximum_interval(
   set : FuzzySet,
   output : LinguisticVariable,
@@ -746,11 +815,9 @@ fn maximum_interval(
   implication : Implication,
   strategy : Defuzzification,
 ) -> (Double, Double)? {
-  if strategy is MeanOfMaximum &&
-    implication is MinimumImplication &&
-    firing > 0.0 &&
-    firing < 1.0 {
-    match set.alpha_cut(firing, output.minimum, output.maximum) {
+  if strategy is MeanOfMaximum && firing > 0.0 {
+    let level = if implication is MinimumImplication { firing } else { 1.0 }
+    match set.alpha_cut(level, output.minimum, output.maximum) {
       Ok(interval) => interval
       Err(_) => None
     }
@@ -760,47 +827,195 @@ fn maximum_interval(
 }
 
 ///|
-// Adaptive knots are not equal-mass observations. Measure the union of
-// maximal flat runs, falling back to arithmetic MOM for isolated peaks.
+// The seven built-in shapes are unimodal. A rule maximizes on its clipped
+// plateau, its natural top, or the domain endpoint nearest that top. Adjacent
+// equally rounded samples alone cannot prove an interval is flat.
+priv struct PeakRegion {
+  height : Double
+  log_loss : Double
+  lo : Double
+  hi : Double
+}
+
+///|
+// Only used when a grade rounds to one. In log space a product of tiny
+// complements is a sum, and sigmoid tails survive exp(-z) underflow.
+fn FuzzySet::log_complement(self : FuzzySet, x : Double) -> Double {
+  match self.shape {
+    Sigmoid(slope, center) => {
+      let z = slope * (x - center)
+      -z - @math.ln_1p(@math.exp(-z))
+    }
+    _ => @math.ln(self.complement(x))
+  }
+}
+
+///|
+fn consequent_peak(
+  set : FuzzySet,
+  output : LinguisticVariable,
+  firing : Double,
+  implication : Implication,
+  cut : (Double, Double)?,
+) -> PeakRegion {
+  // An attained height has zero deficit, i.e. log(0) = -infinity.
+  let exact = -1.0 / 0.0
+  if cut is Some((lo, hi)) {
+    return { height: firing, log_loss: exact, lo, hi, }
+  }
+  let x = match set.shape {
+    Sigmoid(slope, _) =>
+      if slope > 0.0 {
+        output.maximum
+      } else {
+        output.minimum
+      }
+    LeftShoulder(_, _) => output.minimum
+    RightShoulder(_, _) => output.maximum
+    Triangle(_, c, _) | Trapezoid(_, c, _, _) | Gaussian(c, _) | Singleton(c) =>
+      if c < output.minimum {
+        output.minimum
+      } else {
+        output.maximum
+      }
+  }
+  let grade = set.membership(x)
+  let height = match implication {
+    MinimumImplication => and_min(firing, grade)
+    ProductImplication => firing * grade
+  }
+  // A rounded 1 is not an attained 1 (e.g. a sigmoid tail). Compare
+  // representable deficits before treating two such maxima as equal.
+  let log_loss = if grade == 1.0 {
+    @math.ln(firing) + set.log_complement(x)
+  } else {
+    exact
+  }
+  { height, log_loss, lo: x, hi: x, }
+}
+
+///|
+// Measure the union of the winning closed intervals, not the sum of their
+// lengths. If they are all points, each distinct coordinate has one vote.
+fn region_mean(regions : Array[(Double, Double)]) -> Double {
+  regions.sort_by((a, b) => a.0.compare(b.0))
+  let mut span = 0.0
+  let mut mean = 0.0
+  let mut count = 0
+  let mut i = 0
+  while i < regions.length() {
+    let (start, end) = regions[i]
+    let mut last = end
+    i = i + 1
+    while i < regions.length() && regions[i].0 <= last {
+      last = or_max(last, regions[i].1)
+      i = i + 1
+    }
+    let width = last - start
+    if width > 0.0 {
+      let mid = start + 0.5 * width
+      if span == 0.0 {
+        mean = mid
+      } else {
+        mean = mean + (mid - mean) * (width / (span + width))
+      }
+      span = span + width
+    } else if span == 0.0 {
+      count = count + 1
+      mean = mean + (start - mean) / count.to_double()
+    }
+  }
+  mean
+}
+
+///|
+// A sampled probability union may have no common top (lo > hi).
+priv struct UnionSample {
+  log_loss : Double
+  lo : Double
+  hi : Double
+}
+
+///|
 fn controller_value(
   axis : Array[Double],
   grades : Array[Double],
   strategy : Defuzzification,
+  peaks : Array[PeakRegion],
+  samples : Array[UnionSample],
 ) -> Result[Double, SampleError] {
-  if strategy is MeanOfMaximum {
-    let mut peak = 0.0
-    for g in grades {
+  if !(strategy is MeanOfMaximum) {
+    return defuzzify(axis, grades, strategy)
+  }
+  let regions = Array()
+  let mut peak = 0.0
+  let mut best_log_loss = 0.0
+  if samples.length() == 0 {
+    // max_i f_i reaches its maximum on the union of all winning regions.
+    // A probabilistic union reaches one exactly where some rule reaches one.
+    for p in peaks {
+      if p.height > peak || (p.height == peak && p.log_loss < best_log_loss) {
+        peak = p.height
+        best_log_loss = p.log_loss
+        regions.clear()
+      }
+      if p.height == peak && p.log_loss == best_log_loss {
+        regions.push((p.lo, p.hi))
+      }
+    }
+  } else {
+    // Overlapping non-unit probability terms can peak between rule tops.
+    for i in 0..<grades.length() {
+      let g = grades[i]
       if !finite(g) || g < 0.0 || g > 1.0 {
         return Err(GradeOutOfRange)
       }
-      peak = or_max(peak, g)
+      let tail = samples[i].log_loss
+      if g > peak || (g == peak && tail < best_log_loss) {
+        peak = g
+        best_log_loss = tail
+      }
     }
     if peak == 0.0 {
       return Err(ZeroArea)
     }
-    let mut span = 0.0
-    let mut mean = 0.0
+    // Even several rules can share one true maximizer. A neighboring
+    // sample rounded to the same height must not stretch it into a plateau.
+    // Each left endpoint is already an axis knot; include it just once.
+    for i, sample in samples {
+      if grades[i] == peak && sample.log_loss == best_log_loss {
+        if sample.lo > sample.hi {
+          // Competing non-coincident tops: use the sampled curve below.
+          regions.clear()
+          break
+        }
+        if axis[i] == sample.lo {
+          regions.push((sample.lo, sample.hi))
+        }
+      }
+    }
+    if regions.length() > 0 {
+      return Ok(region_mean(regions))
+    }
     let mut i = 0
     while i < grades.length() {
-      if grades[i] == peak {
+      if grades[i] == peak && samples[i].log_loss == best_log_loss {
         let start = axis[i]
-        while i + 1 < grades.length() && grades[i + 1] == peak {
+        while i + 1 < grades.length() &&
+              grades[i + 1] == peak &&
+              samples[i + 1].log_loss == best_log_loss {
           i = i + 1
         }
-        let width = axis[i] - start
-        if width > 0.0 {
-          span = span + width
-          let mid = start + 0.5 * width
-          mean = mean + (mid - mean) * (width / span)
-        }
+        regions.push((start, axis[i]))
       }
       i = i + 1
     }
-    if span > 0.0 {
-      return Ok(mean)
-    }
   }
-  defuzzify(axis, grades, strategy)
+  if peak == 0.0 {
+    Err(ZeroArea)
+  } else {
+    Ok(region_mean(regions))
+  }
 }
 
 ///|
@@ -876,73 +1091,82 @@ fn uniform_axis(
 }
 
 ///|
+// Keep the rounding residue when large terms cancel. Non-finite raw
+// diagnostic results must not turn an inactive rule into a contribution.
+fn compensated_add(sum : (Double, Double), term : Double) -> (Double, Double) {
+  let (high, low) = sum
+  let next = high + term
+  if !finite(next) {
+    return (next, 0.0)
+  }
+  let residual = if high.abs() >= term.abs() {
+    high - next + term
+  } else {
+    term - next + high
+  }
+  (next, low + residual)
+}
+
+///|
+fn linear_value(
+  bias : Double,
+  coefficients : Array[Double],
+  values : Array[Double],
+) -> Double {
+  let mut sum = (bias, 0.0)
+  for i, value in values {
+    sum = compensated_add(sum, coefficients[i] * value)
+  }
+  sum.0 + sum.1
+}
+
+///|
 /// Evaluate a first-order Sugeno system with weighted-average aggregation.
 pub fn System::infer_sugeno(
   self : System,
   values : Array[Double],
 ) -> Result[Array[Double], FuzzyError] {
-  if values.length() != self.inputs.length() {
-    return Err(InputCount(self.inputs.length(), values.length()))
-  }
-  match validate_finite_inputs(self.inputs, values) {
+  let activations = match self.activations(values) {
     Err(error) => return Err(error)
-    Ok(_) => ()
+    Ok(rows) => rows
   }
   let result = Array()
   for output in self.outputs {
-    let mut numerator = 0.0
-    let mut denominator = 0.0
-    for current_rule in self.rules {
-      match current_rule.consequent {
-        SugenoConstant(name, constant) if name == output.name => {
-          let firing = match
-            evaluate_antecedent(
-              current_rule.antecedent,
-              self.inputs,
-              values,
-              self.connective,
-            ) {
-            Err(error) => return Err(error)
-            Ok(grade) => grade * current_rule.weight
-          }
-          numerator = numerator + firing * constant
-          denominator = denominator + firing
-        }
-        SugenoLinear(name, constant, coefficients) if name == output.name => {
-          if coefficients.length() != values.length() {
-            return Err(CoefficientCount(output.name))
-          }
-          let firing = match
-            evaluate_antecedent(
-              current_rule.antecedent,
-              self.inputs,
-              values,
-              self.connective,
-            ) {
-            Err(error) => return Err(error)
-            Ok(grade) => grade * current_rule.weight
-          }
-          // A dead rule cannot contribute even if its linear form overflows.
-          if firing == 0.0 {
-            continue
-          }
-          let mut consequent_value = constant
-          let mut index = 0
-          while index < values.length() {
-            consequent_value = consequent_value +
-              coefficients[index] * values[index]
-            index = index + 1
-          }
-          numerator = numerator + firing * consequent_value
-          denominator = denominator + firing
-        }
+    let mut peak = 0.0
+    for i, r in self.rules {
+      match r.consequent {
+        SugenoConstant(name, _) | SugenoLinear(name, _, _) if name ==
+          output.name => peak = or_max(peak, activations[i].weighted_grade)
         _ => ()
       }
     }
-    if denominator == 0.0 {
+    if peak == 0.0 {
       return Err(NoFiredRule(output.name))
     }
-    result.push(numerator / denominator)
+    // Rescale together before multiplying tiny strengths by the consequent.
+    // Preserve the strengths in activations and contribution diagnostics.
+    let scale = if peak < 1.0e-100 { peak } else { 1.0 }
+    let mut numerator = (0.0, 0.0)
+    let mut denominator = (0.0, 0.0)
+    for i, r in self.rules {
+      let weight = activations[i].weighted_grade / scale
+      if weight == 0.0 {
+        continue
+      }
+      let value = match r.consequent {
+        SugenoConstant(name, constant) if name == output.name => constant
+        SugenoLinear(name, bias, coefficients) if name == output.name => {
+          if coefficients.length() != values.length() {
+            return Err(CoefficientCount(output.name))
+          }
+          linear_value(bias, coefficients, values)
+        }
+        _ => continue
+      }
+      numerator = compensated_add(numerator, weight * value)
+      denominator = compensated_add(denominator, weight)
+    }
+    result.push((numerator.0 + numerator.1) / (denominator.0 + denominator.1))
   }
   Ok(result)
 }
@@ -1107,16 +1331,34 @@ pub fn LinguisticVariable::maximizers(
   self : LinguisticVariable,
   value : Double,
 ) -> Array[String] {
+  self.strongest_labels(value, self.fuzzify(value))
+}
+
+///|
+// Use the same comparison for label queries and classification. A rounded
+// sigmoid tail need not equal a true plateau, or another rounded tail.
+fn LinguisticVariable::strongest_labels(
+  self : LinguisticVariable,
+  value : Double,
+  grades : Array[Double],
+) -> Array[String] {
   let mut best = -1.0
+  let mut best_loss = 0.0
   let labels = Array()
-  for set in self.sets {
-    let grade = set.membership(value)
-    if grade > best {
+  for i in 0..<grades.length() {
+    let grade = grades[i]
+    let loss = if grade == 1.0 {
+      self.sets[i].log_complement(value)
+    } else {
+      0.0
+    }
+    if grade > best || (grade == best && loss < best_loss) {
       best = grade
+      best_loss = loss
       labels.clear()
-      labels.push(set.name)
-    } else if grade == best {
-      labels.push(set.name)
+    }
+    if grade == best && loss == best_loss {
+      labels.push(self.sets[i].name)
     }
   }
   labels
@@ -1199,33 +1441,20 @@ pub fn defuzzify(
     Err(error) => return Err(error)
     Ok(_) => ()
   }
-  if axis.length() != grades.length() {
-    return Err(SampleCountMismatch)
+  let mut maximum = 0.0
+  for grade in grades {
+    maximum = or_max(maximum, grade)
   }
-  if axis.length() < 2 {
-    return Err(TooFewSamples)
+  if maximum == 0.0 {
+    return Err(ZeroArea)
   }
-  let mut i = 0
-  while i < axis.length() {
-    if grades[i] < 0.0 || grades[i] > 1.0 {
-      return Err(GradeOutOfRange)
-    }
-    if i > 0 && axis[i] <= axis[i - 1] {
-      return Err(NonIncreasingAxis)
-    }
-    i = i + 1
-  }
+  // A common coordinate scale cancels in each method. Keep very small or
+  // large first moments representable without changing the ordinary path.
+  let extent = or_max(axis[0].abs(), axis[axis.length() - 1].abs())
+  let scale = if extent < 1.0e-100 || extent > 1.0e100 { extent } else { 1.0 }
+  let axis = if scale == 1.0 { axis } else { axis.map(x => x / scale) }
   match strategy {
     MeanOfMaximum => {
-      let mut maximum = grades[0]
-      for grade in grades {
-        if grade > maximum {
-          maximum = grade
-        }
-      }
-      if maximum == 0.0 {
-        return Err(ZeroArea)
-      }
       let mut sum = 0.0
       let mut count = 0
       let mut j = 0
@@ -1236,9 +1465,15 @@ pub fn defuzzify(
         }
         j = j + 1
       }
-      Ok(sum / count.to_double())
+      Ok(sum / count.to_double() * scale)
     }
     SampledCentroid | Bisector => {
+      // A positive common height factor does not change either abscissa.
+      let grades = if maximum < 1.0e-100 {
+        grades.map(g => g / maximum)
+      } else {
+        grades
+      }
       let mut total_area = 0.0
       let mut moment = 0.0
       let mut j = 1
@@ -1259,7 +1494,7 @@ pub fn defuzzify(
         return Err(ZeroArea)
       }
       match strategy {
-        SampledCentroid => Ok(moment / total_area)
+        SampledCentroid => Ok(moment / total_area * scale)
         Bisector => {
           let target = total_area / 2.0
           let mut accumulated = 0.0
@@ -1267,14 +1502,18 @@ pub fn defuzzify(
           while k < axis.length() {
             let width = axis[k] - axis[k - 1]
             let area = width * (grades[k - 1] + grades[k]) / 2.0
-            if accumulated + area >= target {
-              let fraction = (target - accumulated) / area
-              return Ok(axis[k - 1] + fraction * width)
+            if area > 0.0 && accumulated + area >= target {
+              let fraction = if target == 0.0 {
+                0.5
+              } else {
+                (target - accumulated) / area
+              }
+              return Ok((axis[k - 1] + fraction * width) * scale)
             }
             accumulated = accumulated + area
             k = k + 1
           }
-          Ok(axis[axis.length() - 1])
+          Ok(axis[axis.length() - 1] * scale)
         }
         MeanOfMaximum => Err(ZeroArea)
       }
@@ -1439,29 +1678,18 @@ pub fn SampledCurve::area(self : SampledCurve) -> Result[Double, SampleError] {
     Err(error) => return Err(error)
     Ok(_) => ()
   }
-  if self.axis.length() != self.grades.length() {
-    return Err(SampleCountMismatch)
-  }
-  if self.axis.length() < 2 {
-    return Err(TooFewSamples)
-  }
   let mut total = 0.0
-  let mut index = 1
-  while index < self.axis.length() {
-    if self.axis[index] <= self.axis[index - 1] {
-      return Err(NonIncreasingAxis)
+  for index in 1..<self.axis.length() {
+    let width = self.axis[index] - self.axis[index - 1]
+    let height_sum = self.grades[index - 1] + self.grades[index]
+    // Halve large sums before multiplying; halving a tiny grade first
+    // could instead lose a representable area on a wide axis.
+    let area = if height_sum > 1.0 {
+      width * (height_sum * 0.5)
+    } else {
+      width * height_sum * 0.5
     }
-    if self.grades[index - 1] < 0.0 ||
-      self.grades[index - 1] > 1.0 ||
-      self.grades[index] < 0.0 ||
-      self.grades[index] > 1.0 {
-      return Err(GradeOutOfRange)
-    }
-    total = total +
-      (self.axis[index] - self.axis[index - 1]) *
-      (self.grades[index - 1] + self.grades[index]) /
-      2.0
-    index = index + 1
+    total = total + area
   }
   Ok(total)
 }
@@ -1525,24 +1753,34 @@ pub fn fuzzy_jaccard(
       match sample_set(right, minimum, maximum, resolution) {
         Err(error) => Err(error)
         Ok(right_curve) => {
+          // The span, peak grade and trapezoid factor 1/2 cancel in the
+          // ratio. Do not form two physical areas that may both round to
+          // zero or infinity even for a nonempty set compared with itself.
+          let mut peak = 0.0
+          for i in 0..<resolution {
+            peak = or_max(
+              peak,
+              or_max(left_curve.grades[i], right_curve.grades[i]),
+            )
+          }
+          if peak == 0.0 {
+            return Err(NoMembershipArea)
+          }
           let mut intersection = 0.0
           let mut union = 0.0
-          let mut index = 1
-          while index < resolution {
-            let width = left_curve.axis[index] - left_curve.axis[index - 1]
-            let left_low = left_curve.grades[index - 1]
-            let left_high = left_curve.grades[index]
-            let right_low = right_curve.grades[index - 1]
-            let right_high = right_curve.grades[index]
+          for index in 1..<resolution {
+            let width = (left_curve.axis[index] - left_curve.axis[index - 1]) /
+              (maximum - minimum)
+            let left_low = left_curve.grades[index - 1] / peak
+            let left_high = left_curve.grades[index] / peak
+            let right_low = right_curve.grades[index - 1] / peak
+            let right_high = right_curve.grades[index] / peak
             intersection = intersection +
               width *
-              (and_min(left_low, right_low) + and_min(left_high, right_high)) /
-              2.0
+              (and_min(left_low, right_low) + and_min(left_high, right_high))
             union = union +
               width *
-              (or_max(left_low, right_low) + or_max(left_high, right_high)) /
-              2.0
-            index = index + 1
+              (or_max(left_low, right_low) + or_max(left_high, right_high))
           }
           if union == 0.0 {
             Err(NoMembershipArea)
@@ -1712,12 +1950,7 @@ pub fn System::sugeno_contributions(
         if coefficients.length() != values.length() {
           return Err(CoefficientCount(output_name))
         }
-        let mut output = bias
-        let mut input_index = 0
-        while input_index < values.length() {
-          output = output + coefficients[input_index] * values[input_index]
-          input_index = input_index + 1
-        }
+        let output = linear_value(bias, coefficients, values)
         let grade = match
           evaluate_antecedent(
             current_rule.antecedent,
@@ -1776,7 +2009,7 @@ pub fn LinguisticVariable::classify(
   if sum == 0.0 {
     return Err(NoLabelMatches(self.name))
   }
-  let labels = Array()
+  let labels = self.strongest_labels(value, grades)
   // 1 - sum(p_i^2) = 2 sum_{j<i} p_i*p_j. The latter does not lose
   // minority labels when the largest normalized grade rounds to one.
   let mut pairs = 0.0
@@ -1786,9 +2019,6 @@ pub fn LinguisticVariable::classify(
     let probability = grades[index] / sum
     pairs = pairs + prefix * probability
     prefix = prefix + probability
-    if grades[index] == maximum {
-      labels.push(self.sets[index].name)
-    }
     index = index + 1
   }
   let count = grades.length().to_double()
@@ -1871,7 +2101,7 @@ fn alpha_crossing(zero : Double, plateau : Double, alpha : Double) -> Double {
   if alpha == 1.0 {
     return plateau
   }
-  if alpha == 0.5 && finite(zero + plateau) {
+  let crossing = if alpha == 0.5 && finite(zero + plateau) {
     (zero + plateau) * 0.5
   } else if (zero < 0.0) != (plateau < 0.0) {
     // Avoid losing the low bits of the span when crossing zero.
@@ -1880,6 +2110,13 @@ fn alpha_crossing(zero : Double, plateau : Double, alpha : Double) -> Double {
     plateau + (1.0 - alpha) * (zero - plateau)
   } else {
     zero + alpha * (plateau - zero)
+  }
+  // No positive cut can contain a zero-grade foot. Round inward only if
+  // interpolation collapsed onto that foot; vertical sides stay closed.
+  if crossing == zero && zero != plateau {
+    exterior_neighbor(zero, plateau > zero)
+  } else {
+    crossing
   }
 }
 
@@ -1937,6 +2174,24 @@ pub fn FuzzySet::alpha_cut(
   match interval {
     None => Ok(None)
     Some((start, end)) => {
+      // At a clipped linear contact, compare in grade space. Reconstructing
+      // the coordinate can put the crossing on the wrong side of zero.
+      if alpha < 1.0 && (start >= maximum || end <= minimum) {
+        match self.shape {
+          Triangle(_, _, _)
+          | Trapezoid(_, _, _, _)
+          | LeftShoulder(_, _)
+          | RightShoulder(_, _) => {
+            let edge = if start >= maximum { maximum } else { minimum }
+            return if self.membership(edge) >= alpha {
+              Ok(Some((edge, edge)))
+            } else {
+              Ok(None)
+            }
+          }
+          _ => ()
+        }
+      }
       let clipped_start = if start < minimum { minimum } else { start }
       let clipped_end = if end > maximum { maximum } else { end }
       if clipped_start > maximum ||
