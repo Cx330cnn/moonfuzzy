@@ -60,7 +60,7 @@ moon test --target wasm --deny-warn
 moon run --target wasm cmd/main
 ```
 
-示例构造一个温度到风扇命令的 Sugeno 控制器；输入 `5.0` 时，两条规则等强激活，输出 `50`。示例源代码位于 [`cmd/main/main.mbt`](cmd/main/main.mbt)。当前源码 119 项测试（38 项白盒、81 项公开入口黑盒）覆盖形状边界与不变量、参数错误、模型引用、Mamdani/Sugeno 独立数值预期、批量等价、规则覆盖/trace、分类、alpha-cut、采样工具、非有限数值与数组快照。将上述命令中的 `wasm` 替换为 `wasm-gc` 或 `js` 可复验其它受测目标。
+示例构造一个温度到风扇命令的 Sugeno 控制器；输入 `5.0` 时，两条规则等强激活，输出 `50`。示例源代码位于 [`cmd/main/main.mbt`](cmd/main/main.mbt)。当前源码 123 项测试（38 项白盒、85 项公开入口黑盒）覆盖形状边界与不变量、参数错误、模型引用、Mamdani/Sugeno 独立数值预期、批量等价、规则覆盖/trace、分类、alpha-cut、采样工具、非有限数值与数组快照。将上述命令中的 `wasm` 替换为 `wasm-gc` 或 `js` 可复验其它受测目标。
 
 ## 下游接入
 

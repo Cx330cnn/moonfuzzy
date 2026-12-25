@@ -349,3 +349,79 @@ test "a rounded zero firing strength is not an inactive linear or constant term"
     )
   }
 }
+
+///|
+test "overflowing products cancel without erasing ordinary affine terms or bias" {
+  let x = @moonfuzzy.variable("x", 0.0, 2.0, [
+    @moonfuzzy.singleton("on", 1.0).unwrap(),
+  ]).unwrap()
+  let v = name => @moonfuzzy.variable(name, 0.0, 1.0e308, []).unwrap()
+  let on = @moonfuzzy.is_set("x", "on")
+  let inputs = [x, v("a"), v("b"), v("c")]
+  let tiny = 1L.reinterpret_as_double()
+  for
+    (coeff, values, expected) in [
+      ([1.0, 1.0, -1.0], [1.0e308, 1.0e308, 1.0e308], 1.0e308),
+      ([1.0e308, -1.0e308, 1.0e-40], [2.0, 2.0, 1.0e40], 2.0),
+      ([1.0e308, 1.0e-40, -1.0e308], [1.0e308, 1.0e40, 1.0e308], 2.0),
+      ([-1.0, tiny, tiny], [1.0, 0.5, 0.5], tiny),
+    ] {
+    let rule = @moonfuzzy.rule(
+      on,
+      @moonfuzzy.sugeno_linear("y", 1.0, [0.0] + coeff),
+      1.0,
+    ).unwrap()
+    let model = @moonfuzzy.system(
+      inputs,
+      [v("y")],
+      [rule],
+      @moonfuzzy.min_max_connective(),
+    ).unwrap()
+    let row = [1.0] + values
+    assert_eq(model.infer_sugeno(row).unwrap(), [expected])
+    assert_eq(
+      model.sugeno_contributions("y", row).unwrap()[0].consequent_value,
+      expected,
+    )
+  }
+}
+
+///|
+test "positive averages stay inside the active consequent range at both finite limits" {
+  for value in [1.7976931348623157e308, -1.7976931348623157e308] {
+    let c = @moonfuzzy.sugeno_constant("y", value)
+    for i in 1..<101 {
+      let model = stable_sugeno([
+        (c, 0.75),
+        (c, 0.2),
+        (c, i.to_double() / 100.0),
+        (@moonfuzzy.sugeno_constant("y", -value), 0.0),
+      ])
+      assert_eq(model.infer_sugeno([1.0, 1.0]).unwrap(), [value])
+    }
+  }
+}
+
+///|
+test "cancelling huge rules keep the contribution of a subnormal rule across permutations" {
+  let large = @moonfuzzy.sugeno_constant("y", 1.0e308)
+  let neg = @moonfuzzy.sugeno_constant("y", -1.0e308)
+  let small = @moonfuzzy.sugeno_constant("y", 3L.reinterpret_as_double())
+  for terms in [[large, neg, small], [large, small, neg], [small, neg, large]] {
+    let model = stable_sugeno(terms.map(t => (t, 1.0)))
+    assert_eq(model.infer_sugeno([1.0, 1.0]).unwrap(), [
+      1L.reinterpret_as_double(),
+    ])
+  }
+}
+
+///|
+test "normalization before dividing by small activations preserves a large mixed average" {
+  for w in [1.0e-110, 1.0e-100, 1.0e-95, 1.0e-40, 1.0] {
+    let model = stable_sugeno([
+      (@moonfuzzy.sugeno_constant("y", 1.0e200), w),
+      (@moonfuzzy.sugeno_constant("y", 0.0), w),
+    ])
+    assert_eq(model.infer_sugeno([1.0, 1.0]).unwrap(), [5.0e199])
+  }
+}

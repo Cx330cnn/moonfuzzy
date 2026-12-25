@@ -1207,25 +1207,40 @@ fn linear_value(
   coefficients : Array[Double],
   values : Array[Double],
 ) -> Double {
-  let mut sum = (bias, 0.0)
-  for i, value in values {
-    sum = compensated_add(sum, coefficients[i] * value)
+  // Separate very large and very small products. A common divisor based
+  // only on the coefficients can still overflow on large inputs, and can
+  // erase an ordinary term when the large products cancel. 2^544 on both
+  // factors leaves enough headroom even for Int32.MAX products of MAX_VALUE.
+  let power = 5.758609657015292e163
+  let mut large = (0.0, 0.0)
+  let mut middle = (0.0, 0.0)
+  let mut small = (0.0, 0.0)
+  if bias.abs() > 1.0e290 {
+    large = (bias / power / power, 0.0)
+  } else {
+    middle = (bias, 0.0)
   }
-  let value = sum.0 + sum.1
-  if finite(value) {
-    return value
-  }
-  // Recompute only on overflow. A finite affine result can be hidden by
-  // very large products of opposite signs or a large partial sum.
-  let mut magnitude = or_max(bias.abs(), 1.0)
-  for a in coefficients {
-    magnitude = or_max(magnitude, a.abs())
-  }
-  sum = (bias / magnitude, 0.0)
   for i, x in values {
-    sum = compensated_add(sum, coefficients[i] / magnitude * x)
+    let a = coefficients[i]
+    let product = a * x
+    if product.abs() > 1.0e290 {
+      large = compensated_add(large, a / power * (x / power))
+    } else if product.abs() < 1.0e-290 && a != 0.0 && x != 0.0 {
+      small = compensated_add(small, a * power * (x * power))
+    } else {
+      middle = compensated_add(middle, product)
+    }
   }
-  (sum.0 + sum.1) * magnitude
+  let normal = middle.0 + middle.1
+  if large.0 + large.1 != 0.0 {
+    let combined = compensated_add(large, normal / power / power)
+    (combined.0 + combined.1) * power * power
+  } else if normal.abs() < 1.0e-100 {
+    let combined = compensated_add(small, normal * power * power)
+    (combined.0 + combined.1) / power / power
+  } else {
+    normal
+  }
 }
 
 ///|
@@ -1295,10 +1310,14 @@ pub fn System::infer_sugeno(
     }
     let scale = if tiny || peak < 1.0e-100 { peak } else { 1.0 }
     let mut numerator = (0.0, 0.0)
+    let mut large = (0.0, 0.0)
     let mut denominator = (0.0, 0.0)
-    // Start in units of 2^-512 to keep a small constant from rounding
-    // to zero before division. Switch units only for very large values.
-    let mut unit = 7.458340731200207e-155
+    let mut lower = 1.7976931348623157e308
+    let mut upper = -1.7976931348623157e308
+    // Accumulate in two power-of-two units. Converting the entire sum to
+    // the larger unit too early loses tiny terms even if large ones cancel.
+    let small_unit = 7.458340731200207e-155
+    let large_unit = 4294967296.0
     for i, r in self.rules {
       // Filter outputs before applying an output-specific scale.
       match r.consequent {
@@ -1323,29 +1342,49 @@ pub fn System::infer_sugeno(
       if !finite(value) {
         return Err(ValueOutsideDomain(output.name))
       }
-      // Scaling by an exact power of two leaves headroom for all Int32
-      // rule counts and keeps the weighted mean finite even near MAX_VALUE.
-      if unit < 1.0 && value.abs() > 1.0e140 {
-        let factor = unit / 4294967296.0
-        numerator = (numerator.0 * factor, numerator.1 * factor)
-        unit = 4294967296.0
-      }
+      lower = and_min(lower, value)
+      upper = or_max(upper, value)
+      let big = value.abs() > 1.0e140
+      let unit = if big { large_unit } else { small_unit }
       let term = if !tiny && activations[i].weighted_grade < 1.0e-290 {
         weighted_term(activations[i].antecedent_grade, r.weight, value / unit) /
         scale
       } else {
         weight * (value / unit)
       }
-      numerator = compensated_add(numerator, term)
+      if big {
+        large = compensated_add(large, term)
+      } else {
+        numerator = compensated_add(numerator, term)
+      }
       denominator = compensated_add(denominator, weight)
     }
-    let mean = (numerator.0 + numerator.1) /
-      (denominator.0 + denominator.1) *
-      unit
-    if !finite(mean) {
-      return Err(ValueOutsideDomain(output.name))
+    let factor = large_unit / small_unit
+    let total = denominator.0 + denominator.1
+    // Choose the unit for the quotient too. Even a small numerator can
+    // become large when the fired rules carry very little total weight.
+    let (sum, unit) = if large.0.abs() < 1.0e130 &&
+      large.1.abs() < 1.0e130 &&
+      (large.0 + large.1).abs() < 1.0e130 * total {
+      let high = compensated_add(numerator, large.0 * factor)
+      (compensated_add(high, large.1 * factor), small_unit)
+    } else {
+      let high = compensated_add(large, numerator.0 / factor)
+      (compensated_add(high, numerator.1 / factor), large_unit)
     }
-    result.push(mean)
+    let mean = (sum.0 + sum.1) / total * unit
+    // A positive weighted average is bounded by the active values, not by
+    // the declared output domain. At MAX_VALUE one rounding step can turn
+    // that bound into infinity. Non-finite consequents were rejected above.
+    if mean < lower {
+      result.push(lower)
+    } else if mean > upper {
+      result.push(upper)
+    } else if !finite(mean) {
+      return Err(ValueOutsideDomain(output.name))
+    } else {
+      result.push(mean)
+    }
   }
   Ok(result)
 }
