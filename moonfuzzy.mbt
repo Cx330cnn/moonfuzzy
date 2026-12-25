@@ -144,7 +144,7 @@ pub fn FuzzySet::membership(self : FuzzySet, value : Double) -> Double {
       let z = (value - center) / spread
       @math.exp(-0.5 * z * z)
     }
-    Sigmoid(slope, center) => 1.0 / (1.0 + @math.exp(-slope * (value - center)))
+    Sigmoid(slope, center) => logistic(slope * (value - center))
     LeftShoulder(plateau_end, zero_start) =>
       if value <= plateau_end {
         1.0
@@ -161,6 +161,35 @@ pub fn FuzzySet::membership(self : FuzzySet, value : Double) -> Double {
       } else {
         (value - zero_end) / (plateau_start - zero_end)
       }
+  }
+}
+
+///|
+fn logistic(z : Double) -> Double {
+  if z >= 0.0 {
+    1.0 / (1.0 + @math.exp(-z))
+  } else {
+    let e = @math.exp(z)
+    e / (1.0 + e)
+  }
+}
+
+///|
+// Evaluate small complements directly instead of subtracting a rounded 1.
+fn FuzzySet::complement(self : FuzzySet, x : Double) -> Double {
+  match self.shape {
+    Sigmoid(slope, center) => logistic(-slope * (x - center))
+    Gaussian(center, spread) => {
+      let z = (x - center) / spread
+      -@math.expm1(-0.5 * z * z)
+    }
+    Triangle(a, b, _) if x > a && x < b => (b - x) / (b - a)
+    Triangle(_, b, c) if x > b && x < c => (x - b) / (c - b)
+    Trapezoid(a, b, _, _) | RightShoulder(a, b) if x > a && x < b =>
+      (b - x) / (b - a)
+    Trapezoid(_, _, c, d) | LeftShoulder(c, d) if x > c && x < d =>
+      (x - c) / (d - c)
+    _ => 1.0 - self.membership(x)
   }
 }
 
@@ -213,7 +242,16 @@ pub fn or_max(left : Double, right : Double) -> Double {
 ///|
 /// Combine alternative antecedent grades using the probabilistic sum.
 pub fn or_probabilistic(left : Double, right : Double) -> Double {
-  left + right - left * right
+  // Keep the absorbing element 1 exact, without erasing small unions.
+  if left + right <= 1.0 {
+    // The rounded sum may already equal the larger input. Subtracting
+    // the product must never lower the union below either operand.
+    or_max(or_max(left, right), left + right - left * right)
+  } else if left >= right {
+    left + (1.0 - left) * right
+  } else {
+    right + (1.0 - right) * left
+  }
 }
 
 ///|
@@ -353,6 +391,18 @@ fn evaluate_antecedent(
   values : Array[Double],
   connective : Connective,
 ) -> Result[Double, FuzzyError] {
+  evaluate_polarity(node, variables, values, connective, false)
+}
+
+///|
+// Carry negation to the leaves by De Morgan duality, including nested NOT.
+fn evaluate_polarity(
+  node : Antecedent,
+  variables : Array[LinguisticVariable],
+  values : Array[Double],
+  connective : Connective,
+  inverted : Bool,
+) -> Result[Double, FuzzyError] {
   match node {
     Is(variable_name, set_name) =>
       match find_variable(variables, variable_name) {
@@ -360,38 +410,36 @@ fn evaluate_antecedent(
         Some(index) =>
           match find_set(variables[index], set_name) {
             None => Err(MissingSet(variable_name, set_name))
-            Some(set) => Ok(set.membership(values[index]))
+            Some(set) =>
+              Ok(
+                if inverted {
+                  set.complement(values[index])
+                } else {
+                  set.membership(values[index])
+                },
+              )
           }
       }
     Not(child) =>
-      match evaluate_antecedent(child, variables, values, connective) {
-        Err(error) => Err(error)
-        Ok(grade) => Ok(1.0 - grade)
+      evaluate_polarity(child, variables, values, connective, !inverted)
+    And(left, right) | Or(left, right) => {
+      let a = match
+        evaluate_polarity(left, variables, values, connective, inverted) {
+        Err(error) => return Err(error)
+        Ok(v) => v
       }
-    And(left, right) =>
-      combine_children(left, right, variables, values, connective, true)
-    Or(left, right) =>
-      combine_children(left, right, variables, values, connective, false)
-  }
-}
-
-///|
-/// Evaluate both branches and apply the configured t-norm/s-norm.
-fn combine_children(
-  left : Antecedent,
-  right : Antecedent,
-  variables : Array[LinguisticVariable],
-  values : Array[Double],
-  connective : Connective,
-  is_and : Bool,
-) -> Result[Double, FuzzyError] {
-  match evaluate_antecedent(left, variables, values, connective) {
-    Err(error) => Err(error)
-    Ok(a) =>
-      match evaluate_antecedent(right, variables, values, connective) {
-        Err(error) => Err(error)
-        Ok(b) => Ok(combine_grade(a, b, connective, is_and))
+      let b = match
+        evaluate_polarity(right, variables, values, connective, inverted) {
+        Err(error) => return Err(error)
+        Ok(v) => v
       }
+      // The Maximum policy uses maximum for both operators.
+      if inverted && connective is Maximum {
+        Ok(and_min(a, b))
+      } else {
+        Ok(combine_grade(a, b, connective, (node is And(_, _)) != inverted))
+      }
+    }
   }
 }
 
@@ -537,6 +585,21 @@ fn System::mamdani_evaluate(
               output.minimum,
               output.maximum,
             )
+            // A clipped peak has nonzero length even on a two-point grid.
+            match
+              maximum_interval(
+                set,
+                output,
+                activations[rule_index].weighted_grade,
+                implication,
+                defuzzification,
+              ) {
+              Some((lo, hi)) => {
+                base_axis.push(lo)
+                base_axis.push(hi)
+              }
+              None => ()
+            }
           }
         }
         _ => ()
@@ -563,12 +626,32 @@ fn System::mamdani_evaluate(
             Some(found) => found
           }
           let firing = activations[rule_index].weighted_grade
+          // An isolated vertical contact with the closed domain has no
+          // interior area. Never turn a rounding-sized exterior step into mass.
+          let contact = match set.shape {
+            Triangle(a, _, d) | Trapezoid(a, _, _, d) =>
+              a >= output.maximum || d <= output.minimum
+            _ => false
+          }
+          let plateau = maximum_interval(
+            set, output, firing, implication, defuzzification,
+          )
+          let omit = contact && !(defuzzification is MeanOfMaximum)
           let grades = Array()
           let mut point = 0
           while point < axis.length() {
-            let membership = set.membership(axis[point])
+            let membership = if omit {
+              0.0
+            } else {
+              set.membership(axis[point])
+            }
             let implied = match implication {
-              MinimumImplication => and_min(firing, membership)
+              MinimumImplication =>
+                match plateau {
+                  Some((lo, hi)) if axis[point] >= lo && axis[point] <= hi =>
+                    firing
+                  _ => and_min(firing, membership)
+                }
               ProductImplication => firing * membership
             }
             aggregate_grades[point] = match aggregation {
@@ -593,7 +676,8 @@ fn System::mamdani_evaluate(
       }
       rule_index = rule_index + 1
     }
-    let crisp_value = match defuzzify(axis, aggregate_grades, defuzzification) {
+    let crisp_value = match
+      controller_value(axis, aggregate_grades, defuzzification) {
       Err(ZeroArea) => return Err(NoMembershipArea)
       Err(GradeOutOfRange) => return Err(ValueOutsideUnitInterval)
       Err(_) => return Err(InvalidResolution)
@@ -650,6 +734,73 @@ fn add_shape_knots(
       axis.push(x)
     }
   }
+}
+
+///|
+// The closed alpha-cut is exactly the plateau of min(firing, membership).
+// Only MOM needs the additional knots; preserve the sampled area strategies.
+fn maximum_interval(
+  set : FuzzySet,
+  output : LinguisticVariable,
+  firing : Double,
+  implication : Implication,
+  strategy : Defuzzification,
+) -> (Double, Double)? {
+  if strategy is MeanOfMaximum &&
+    implication is MinimumImplication &&
+    firing > 0.0 &&
+    firing < 1.0 {
+    match set.alpha_cut(firing, output.minimum, output.maximum) {
+      Ok(interval) => interval
+      Err(_) => None
+    }
+  } else {
+    None
+  }
+}
+
+///|
+// Adaptive knots are not equal-mass observations. Measure the union of
+// maximal flat runs, falling back to arithmetic MOM for isolated peaks.
+fn controller_value(
+  axis : Array[Double],
+  grades : Array[Double],
+  strategy : Defuzzification,
+) -> Result[Double, SampleError] {
+  if strategy is MeanOfMaximum {
+    let mut peak = 0.0
+    for g in grades {
+      if !finite(g) || g < 0.0 || g > 1.0 {
+        return Err(GradeOutOfRange)
+      }
+      peak = or_max(peak, g)
+    }
+    if peak == 0.0 {
+      return Err(ZeroArea)
+    }
+    let mut span = 0.0
+    let mut mean = 0.0
+    let mut i = 0
+    while i < grades.length() {
+      if grades[i] == peak {
+        let start = axis[i]
+        while i + 1 < grades.length() && grades[i + 1] == peak {
+          i = i + 1
+        }
+        let width = axis[i] - start
+        if width > 0.0 {
+          span = span + width
+          let mid = start + 0.5 * width
+          mean = mean + (mid - mean) * (width / span)
+        }
+      }
+      i = i + 1
+    }
+    if span > 0.0 {
+      return Ok(mean)
+    }
+  }
+  defuzzify(axis, grades, strategy)
 }
 
 ///|
@@ -770,6 +921,10 @@ pub fn System::infer_sugeno(
             ) {
             Err(error) => return Err(error)
             Ok(grade) => grade * current_rule.weight
+          }
+          // A dead rule cannot contribute even if its linear form overflows.
+          if firing == 0.0 {
+            continue
           }
           let mut consequent_value = constant
           let mut index = 0
@@ -1577,7 +1732,11 @@ pub fn System::sugeno_contributions(
           rule_index: index,
           firing_strength: grade,
           consequent_value: output,
-          weighted_value: grade * output,
+          weighted_value: if grade == 0.0 {
+            0.0
+          } else {
+            grade * output
+          },
         })
       }
       _ => ()
@@ -1618,11 +1777,15 @@ pub fn LinguisticVariable::classify(
     return Err(NoLabelMatches(self.name))
   }
   let labels = Array()
-  let mut squared_sum = 0.0
+  // 1 - sum(p_i^2) = 2 sum_{j<i} p_i*p_j. The latter does not lose
+  // minority labels when the largest normalized grade rounds to one.
+  let mut pairs = 0.0
+  let mut prefix = 0.0
   let mut index = 0
   while index < grades.length() {
     let probability = grades[index] / sum
-    squared_sum = squared_sum + probability * probability
+    pairs = pairs + prefix * probability
+    prefix = prefix + probability
     if grades[index] == maximum {
       labels.push(self.sets[index].name)
     }
@@ -1633,7 +1796,7 @@ pub fn LinguisticVariable::classify(
   let ambiguity = if count <= 1.0 {
     0.0
   } else {
-    (1.0 - squared_sum) / maximum_gini
+    and_min(1.0, 2.0 * pairs / maximum_gini)
   }
   Ok({ labels, maximum_grade: maximum, ambiguity, })
 }
@@ -1705,7 +1868,15 @@ pub fn LinguisticVariable::partition_gaps(
 // Interpolate from the nearer endpoint. In particular, alpha=1 must return
 // the declared plateau exactly, not two rounded values on opposite sides.
 fn alpha_crossing(zero : Double, plateau : Double, alpha : Double) -> Double {
-  if alpha > 0.5 {
+  if alpha == 1.0 {
+    return plateau
+  }
+  if alpha == 0.5 && finite(zero + plateau) {
+    (zero + plateau) * 0.5
+  } else if (zero < 0.0) != (plateau < 0.0) {
+    // Avoid losing the low bits of the span when crossing zero.
+    (1.0 - alpha) * zero + alpha * plateau
+  } else if alpha > 0.5 {
     plateau + (1.0 - alpha) * (zero - plateau)
   } else {
     zero + alpha * (plateau - zero)
@@ -1751,7 +1922,7 @@ pub fn FuzzySet::alpha_cut(
       if alpha == 1.0 {
         None
       } else {
-        let crossing = center - @math.ln(1.0 / alpha - 1.0) / slope
+        let crossing = center + (@math.ln(alpha) - @math.ln_1p(-alpha)) / slope
         if slope > 0.0 {
           Some((crossing, maximum))
         } else {
@@ -1828,6 +1999,9 @@ pub fn System::infer_mamdani_batch(
   samples : Array[Array[Double]],
   resolution : Int32,
 ) -> Result[Array[Array[Double]], FuzzyError] {
+  if resolution < 2 {
+    return Err(InvalidResolution)
+  }
   let outputs = Array()
   for sample in samples {
     match self.infer_mamdani(sample, resolution) {
@@ -1900,40 +2074,32 @@ pub fn SampledCurve::membership_at(
     Err(error) => return Err(error)
     Ok(_) => ()
   }
-  if self.axis.length() != self.grades.length() {
-    return Err(SampleCountMismatch)
-  }
-  if self.axis.length() < 2 {
-    return Err(TooFewSamples)
-  }
   if !finite(value) {
     return Err(NonIncreasingAxis)
   }
   if value < self.axis[0] || value > self.axis[self.axis.length() - 1] {
     return Ok(None)
   }
-  let mut index = 1
-  while index < self.axis.length() {
-    if self.axis[index] <= self.axis[index - 1] {
-      return Err(NonIncreasingAxis)
+  for i in 0..<self.axis.length() {
+    if value == self.axis[i] {
+      return Ok(Some(self.grades[i]))
     }
-    if self.grades[index - 1] < 0.0 ||
-      self.grades[index - 1] > 1.0 ||
-      self.grades[index] < 0.0 ||
-      self.grades[index] > 1.0 {
-      return Err(GradeOutOfRange)
-    }
-    if value <= self.axis[index] {
-      let ratio = (value - self.axis[index - 1]) /
-        (self.axis[index] - self.axis[index - 1])
+    if value < self.axis[i] {
+      let left = value - self.axis[i - 1]
+      let right = self.axis[i] - value
+      let span = self.axis[i] - self.axis[i - 1]
+      let a = self.grades[i - 1]
+      let b = self.grades[i]
       return Ok(
         Some(
-          self.grades[index - 1] +
-          ratio * (self.grades[index] - self.grades[index - 1]),
+          if left <= right {
+            a + left / span * (b - a)
+          } else {
+            b + right / span * (a - b)
+          },
         ),
       )
     }
-    index = index + 1
   }
   Ok(Some(self.grades[self.grades.length() - 1]))
 }
