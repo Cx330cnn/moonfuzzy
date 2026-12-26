@@ -4,7 +4,7 @@ MoonFuzzy 是按模糊推理数学定义编写的 MoonBit 库，项目代码以 
 
 ## 运行依赖：MoonBit core
 
-- 本次验证的 [moonbitlang/core](https://github.com/moonbitlang/core) 版本为 `1.0.0-rc3+59b6157b9`，来自官方工具链的 `lib/core`。项目直接导入 `moonbitlang/core/math`，使用 `exp`、`expm1`、`pow`、`ln` 和 `ln_1p`。分发的是 MoonFuzzy 源码，未内置 core 实现、工具链或编译产物。
+- 本次验证的 [moonbitlang/core](https://github.com/moonbitlang/core) 版本为 `1.0.0-rc3+59b6157b9`，来自官方工具链的 `lib/core`。项目直接导入 `moonbitlang/core/math`，使用 `exp`、`expm1`、`pow`、`ln`、`ln_1p` 和 `round`；另使用标准库预导出的 `BigInt` 做分数比较。分发的是 MoonFuzzy 源码，未内置 core 实现、工具链或编译产物。
 - 随附 core 的 [LICENSE](licenses/moonbit-core-LICENSE.txt)、[完整 NOTICE](licenses/moonbit-core-NOTICE.txt) 与 [数学源文件的许可头](licenses/moonbit-core-source-headers.txt)。保留 International Digital Economy Academy、Sun/fdlibm、FreeBSD、V8、Go、musl 等相关来源声明。上游 NOTICE 可能包含历史路径；完整保留不表示每个组件都进入每个后端。
 - 再分发含这些实现的源码或二进制时，应按实际版本及链接组件保留适用的版权、条件、免责、Apache-2.0 许可和 NOTICE；修改上游文件应标明变更。Sun 要求保留原通知，BSD 条款涉及源码与二进制材料中的声明及适用的禁止背书条款，MIT 要求保留版权和许可文本。不能把本清单当作任意下游二进制的完整链接清单。
 

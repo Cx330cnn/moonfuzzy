@@ -118,16 +118,103 @@ pub fn FuzzySet::membership(self : FuzzySet, value : Double) -> Double {
   if !finite(value) {
     return 0.0
   }
-  match self.shape {
+  self.grade_pair(value, false).0
+}
+
+///|
+// Avoid rounding both the distance and span before dividing. Keep the
+// remaining quotient error for products of antecedents, not for a tolerance.
+fn quotient_pair(
+  n : (Double, Double),
+  d : (Double, Double),
+) -> (Double, Double) {
+  let q = n.0 / d.0
+  let p = q * d.0
+  if !finite(p) {
+    return (q, 0.0)
+  }
+  let rem = n.0 - p - product_tail(q, d.0, p) + (n.1 - q * d.1)
+  compensated_add((q, 0.0), rem / d.0)
+}
+
+///|
+// Fast path when all coordinates fit the same short decimal scale.
+// Check each conversion by exact round-trip; in this range both integer
+// differences are exact. Never snap a nearby binary input to a decimal grid.
+fn decimal_span(x : Double, a : Double, b : Double) -> (Double, Double)? {
+  let mut d = 1.0
+  let bound = or_max(x.abs(), or_max(a.abs(), b.abs()))
+  while d <= 1.0e15 && bound * d <= 1.0e15 {
+    let i = @math.round(x * d)
+    if i / d == x {
+      let l = @math.round(a * d)
+      let r = @math.round(b * d)
+      if l / d == a && r / d == b && l != r {
+        return Some((i - l, r - l))
+      }
+    }
+    d *= 10.0
+  }
+  None
+}
+
+///|
+// A binary point between two decimal ticks must not change the scale of
+// the fixed ramp endpoints. Combine each coordinate's own round-trip
+// residual with the exact subtraction error before division.
+fn coordinate_tail(x : Double) -> Double {
+  if x == @math.round(x) {
+    return 0.0
+  }
+  match decimal_span(x, 0.0, 1.0) {
+    Some((n, d)) => quotient_pair((n, 0.0), (d, 0.0)).1
+    None => 0.0
+  }
+}
+
+///|
+fn ramp_pair(
+  x : Double,
+  zero : Double,
+  top : Double,
+  inverse : Bool,
+) -> (Double, Double) {
+  let a = if inverse { top } else { zero }
+  let b = if inverse { zero } else { top }
+  let v = match decimal_span(x, a, b) {
+    Some((n, d)) => quotient_pair((n, 0.0), (d, 0.0))
+    None => {
+      let origin = coordinate_tail(a)
+      let delta = v => {
+        let (large, small) = compensated_add((v, 0.0), -a)
+        compensated_add((large, 0.0), small + (coordinate_tail(v) - origin))
+      }
+      quotient_pair(delta(x), delta(b))
+    }
+  }
+  if v.0 == 1.0 || v.0 == 0.0 {
+    (v.0, 0.0)
+  } else {
+    v
+  }
+}
+
+///|
+fn FuzzySet::grade_pair(
+  self : FuzzySet,
+  value : Double,
+  inverse : Bool,
+) -> (Double, Double) {
+  let grade = match self.shape {
     Triangle(a, b, c) =>
       if value < a || value > c {
         0.0
       } else if value == b {
         1.0
       } else if value < b {
-        (value - a) / (b - a)
+        return ramp_pair(value, a, b, inverse)
       } else {
-        (c - value) / (c - b)
+        return ramp_pair(value, c, b, inverse)
       }
     Trapezoid(a, b, c, d) =>
       if value < a || value > d {
@@ -135,23 +222,29 @@ pub fn FuzzySet::membership(self : FuzzySet, value : Double) -> Double {
       } else if value >= b && value <= c {
         1.0
       } else if value < b {
-        (value - a) / (b - a)
+        return ramp_pair(value, a, b, inverse)
       } else {
-        (d - value) / (d - c)
+        return ramp_pair(value, d, c, inverse)
       }
     Singleton(x) => if value == x { 1.0 } else { 0.0 }
     Gaussian(center, spread) => {
       let z = gaussian_z(value, center, spread)
+      if inverse {
+        return (-@math.expm1(-0.5 * z * z), 0.0)
+      }
       @math.exp(-0.5 * z * z)
     }
-    Sigmoid(slope, center) => logistic(sigmoid_z(value, center, slope))
+    Sigmoid(slope, center) => {
+      let z = sigmoid_z(value, center, slope)
+      return (logistic(if inverse { -z } else { z }), 0.0)
+    }
     LeftShoulder(plateau_end, zero_start) =>
       if value <= plateau_end {
         1.0
       } else if value >= zero_start {
         0.0
       } else {
-        (zero_start - value) / (zero_start - plateau_end)
+        return ramp_pair(value, zero_start, plateau_end, inverse)
       }
     RightShoulder(zero_end, plateau_start) =>
       if value <= zero_end {
@@ -159,9 +252,10 @@ pub fn FuzzySet::membership(self : FuzzySet, value : Double) -> Double {
       } else if value >= plateau_start {
         1.0
       } else {
-        (value - zero_end) / (plateau_start - zero_end)
+        return ramp_pair(value, zero_end, plateau_start, inverse)
       }
   }
+  (if inverse { 1.0 - grade } else { grade }, 0.0)
 }
 
 ///|
@@ -188,32 +282,17 @@ fn sigmoid_z(x : Double, center : Double, slope : Double) -> Double {
 
 ///|
 fn logistic(z : Double) -> Double {
-  if z >= 0.0 {
-    let e = @math.exp(-z)
-    1.0 - e / (1.0 + e)
-  } else {
-    let e = @math.exp(z)
-    e / (1.0 + e)
-  }
+  // Rounding the denominator independently can make the quotient decrease
+  // as the exponential increases, splitting a closed cut by one ulp.
+  let e = @math.exp(-z.abs())
+  let numerator = if z >= 0.0 { 1.0 } else { e }
+  quotient_pair((numerator, 0.0), compensated_add((1.0, 0.0), e)).0
 }
 
 ///|
 // Evaluate small complements directly instead of subtracting a rounded 1.
 fn FuzzySet::complement(self : FuzzySet, x : Double) -> Double {
-  match self.shape {
-    Sigmoid(slope, center) => logistic(-sigmoid_z(x, center, slope))
-    Gaussian(center, spread) => {
-      let z = gaussian_z(x, center, spread)
-      -@math.expm1(-0.5 * z * z)
-    }
-    Triangle(a, b, _) if x > a && x < b => (b - x) / (b - a)
-    Triangle(_, b, c) if x > b && x < c => (x - b) / (c - b)
-    Trapezoid(a, b, _, _) | RightShoulder(a, b) if x > a && x < b =>
-      (b - x) / (b - a)
-    Trapezoid(_, _, c, d) | LeftShoulder(c, d) if x > c && x < d =>
-      (x - c) / (d - c)
-    _ => 1.0 - self.membership(x)
-  }
+  self.grade_pair(x, true).0
 }
 
 ///|
@@ -443,7 +522,27 @@ fn combine_precise(
 priv struct Evaluation {
   raw : Double
   weighted : Double
+  residue : Double
   loss : Double
+}
+
+///|
+// Keep a short decimal weight on the same scale as a ramp evaluated at
+// the corresponding fraction (e.g. 3/10). Only use a fraction that maps
+// back to the original Double; adjacent weights never snap to one another.
+fn weight_fraction(w : Double) -> (Double, Double) {
+  if w == 1.0 || w == 0.0 {
+    return (w, 1.0)
+  }
+  let mut d = 10.0
+  while d <= 1.0e15 {
+    let n = @math.round(w * d)
+    if n / d == w {
+      return (n, d)
+    }
+    d = d * 10.0
+  }
+  (w, 1.0)
 }
 
 ///|
@@ -474,11 +573,7 @@ fn evaluate_antecedent(
           None => return Err(MissingSet(name, label))
           Some(set) => set
         }
-        let g = if inverted {
-          set.complement(values[i])
-        } else {
-          set.membership(values[i])
-        }
+        let (g, tail) = set.grade_pair(values[i], inverted)
         let loss = if !log_loss || g != 1.0 {
           exact
         } else if inverted {
@@ -486,7 +581,17 @@ fn evaluate_antecedent(
         } else {
           set.log_complement(values[i])
         }
-        results.push((g, loss, 0.0))
+        let low = if tail == 0.0 &&
+          g > 0.0 &&
+          g < 1.0 &&
+          !(set.shape is Gaussian(_, _)) &&
+          !(set.shape is Sigmoid(_, _)) {
+          let (n, d) = weight_fraction(g)
+          quotient_pair((n, 0.0), (d, 0.0)).1
+        } else {
+          tail
+        }
+        results.push((g, loss, low))
       }
       Not(child) => todo.push((child, !inverted, parent, -1))
       And(left, right) | Or(left, right) => {
@@ -539,7 +644,11 @@ fn evaluate_antecedent(
                 } else {
                   and_min(acc.1, other.1)
                 },
-                0.0,
+                if is_and {
+                  and_min(acc.2, other.2)
+                } else {
+                  or_max(acc.2, other.2)
+                },
               )
             } else if combine_grade(acc.0, other.0, Minimum, is_and) == other.0 {
               acc = other
@@ -551,12 +660,15 @@ fn evaluate_antecedent(
     }
   }
   let (raw, loss, tail) = results[0]
-  let weighted = if tail == 0.0 || weight == 1.0 {
-    raw * weight
+  let (weighted, residue) = if raw == 0.0 || weight == 0.0 {
+    (0.0, 0.0)
+  } else if weight == 1.0 {
+    (raw, tail)
   } else {
-    combine_precise((raw, tail), (weight, 0.0), true).0
+    let (n, d) = weight_fraction(weight)
+    combine_precise((raw, tail), quotient_pair((n, 0.0), (d, 0.0)), true)
   }
-  Ok({ raw, weighted, loss, })
+  Ok({ raw, weighted, residue, loss, })
 }
 
 ///|
@@ -686,11 +798,30 @@ pub fn System::infer_mamdani_trace(
 priv struct OutputTerm {
   set : FuzzySet
   firing : Double
+  residue : Double
+  exact_firing : Ratio?
   firing_loss : Double
+  firing_tail : Double
   plateau : (Double, Double)?
   top : PeakSpan?
   omit : Bool
   grades : Array[Double]
+}
+
+///|
+// Multiply the two unrounded factors once, both for trace samples and
+// for analytical endpoint maxima. The public grade stays a Double.
+fn product_height(
+  firing : Double,
+  residue : Double,
+  grade : (Double, Double),
+) -> Double {
+  let p = firing * grade.0
+  if grade.0 == 0.0 || grade.0 == 1.0 || (residue == 0.0 && grade.1 == 0.0) {
+    return p
+  }
+  p +
+  (product_tail(firing, grade.0, p) + (residue * grade.0 + firing * grade.1))
 }
 
 ///|
@@ -703,14 +834,14 @@ fn OutputTerm::implied(
   if self.omit || self.firing == 0.0 {
     return 0.0
   }
-  let grade = self.set.membership(x)
+  let grade = self.set.grade_pair(x, false)
   match implication {
     MinimumImplication =>
       match self.plateau {
         Some((lo, hi)) if x >= lo && x <= hi => self.firing
-        _ => clipped_height(self.firing, grade, unit)
+        _ => clipped_height(self.firing, grade.0, unit)
       }
-    ProductImplication => self.firing * grade
+    ProductImplication => product_height(self.firing, self.residue, grade)
   }
 }
 
@@ -738,12 +869,76 @@ fn OutputTerm::linear_side(
 }
 
 ///|
+// Over the open interval the endpoint values are the one-sided limits.
+// A singleton, by contrast, is a sampled peak and includes its neighbors.
+fn OutputTerm::constant_on(self : OutputTerm, lo : Double, hi : Double) -> Bool {
+  if self.omit || self.firing == 0.0 {
+    return true
+  }
+  if self.plateau is Some((a, b)) && lo >= a && hi <= b {
+    return true
+  }
+  match self.set.shape {
+    Triangle(a, _, d) => hi <= a || lo >= d
+    Trapezoid(a, b, c, d) => hi <= a || lo >= d || (lo >= b && hi <= c)
+    LeftShoulder(a, b) | RightShoulder(a, b) => hi <= a || lo >= b
+    Singleton(x) => x < lo || x > hi
+    Gaussian(_, _) | Sigmoid(_, _) => false
+  }
+}
+
+///|
+// S(t,w) = w + (1-w)t. Any number of fixed factors and at most one
+// moving factor preserve an affine side. Two varying factors do not.
+fn union_side(
+  terms : Array[OutputTerm],
+  lo : Double,
+  mid : Double,
+  hi : Double,
+  implication : Implication,
+  tiny : Bool,
+) -> (Bool, (Double, Double, Double)?) {
+  let mut moving = None
+  for term in terms {
+    if !term.constant_on(lo, hi) {
+      if moving is Some(_) {
+        return (false, None)
+      }
+      moving = Some(term)
+    }
+  }
+  match moving {
+    None => (true, None)
+    Some(term) if term.linear_side(lo, hi, implication) => (true, None)
+    Some(term) => (false, if tiny { None } else { term.cut_at(mid) })
+  }
+}
+
+///|
+// Public grades stay Double. A second floor can round two distinct
+// endpoint heights to the same grade, even after grid knots are removed.
+priv struct MassHeight {
+  value : Double
+  rest : Array[Double]?
+}
+
+///|
+fn mass_height(value : Double, column : Array[Double]) -> MassHeight {
+  if column.length() < 2 || column.contains(1.0) {
+    return { value, rest: None, }
+  }
+  let parts = union_parts(column)
+  balance_add(parts, -value)
+  { value, rest: if parts.is_empty() { None } else { Some(parts) }, }
+}
+
+///|
 // A cut is at zero + h*(top-zero). Retain this representation for area
 // comparisons: translating a shape can round its two cuts differently.
 priv struct MassKnot {
   skip : Bool
-  incoming : Double
-  outgoing : Double
+  incoming : MassHeight
+  outgoing : MassHeight
   cut : (Double, Double, Double)?
 }
 
@@ -810,7 +1005,7 @@ fn MassSweep::side_limit(
   implication : Implication,
   aggregation : Aggregation,
   unit : Double,
-) -> (Double, Double) {
+) -> (MassHeight, Double) {
   let mut rank = 0.0
   let mut grade = 0.0
   let column = Array()
@@ -832,7 +1027,7 @@ fn MassSweep::side_limit(
   for g in column {
     grade = or_probabilistic(grade, g)
   }
-  (grade, if column.length() > 1 { -1.0 } else { rank })
+  (mass_height(grade, column), rank)
 }
 
 ///|
@@ -843,6 +1038,7 @@ fn MassSweep::advance(
   grades : Array[Double],
   point : Int32,
   best : Double,
+  column : Array[Double],
   implication : Implication,
   tiny : Bool,
   aggregation : Aggregation,
@@ -860,40 +1056,58 @@ fn MassSweep::advance(
       falling = falling || term.vertical(x, false)
     }
   }
+  let height = mass_height(grades[point], column)
   let (incoming, before) = if rising {
     self.side_limit(terms, x, true, implication, aggregation, unit)
   } else {
-    (grades[point], best)
+    (height, best)
   }
   let (outgoing, after) = if falling {
     self.side_limit(terms, x, false, implication, aggregation, unit)
   } else {
-    (grades[point], best)
+    (height, best)
   }
-  // A ramp ending under a vertical wall still reaches its left limit.
-  // Close that run before beginning the independent outgoing one. This
-  // prevents the artificial exterior neighbor from splitting the ramp.
-  for j, term in terms {
-    let enters = self.ranks[j] == before && !(rising && term.vertical(x, true))
-    let exits = self.ranks[j] == after && !(falling && term.vertical(x, false))
-    let count = if enters { self.runs[j] + 1 } else { 0 }
-    self.runs[j] = if !exits { 0 } else if enters { count } else { 1 }
-    if count >= 3 && grades[point - 1] > 0.0 {
-      if term.linear_side(axis[point - 2], axis[point], implication) {
-        skip = true
-      } else if !tiny && term.cut_at(axis[point - 1]) is Some(boundary) {
-        // Never break a tie between incompatible cuts by iteration order.
-        if cut is Some(previous) && previous != boundary {
-          ambiguous = true
+  if aggregation is ProbabilisticAggregation {
+    if point >= 2 && grades[point - 1] > 0.0 {
+      let (straight, boundary) = union_side(
+        terms,
+        axis[point - 2],
+        axis[point - 1],
+        x,
+        implication,
+        tiny,
+      )
+      skip = straight
+      cut = boundary
+    }
+  } else {
+    // A ramp ending under a vertical wall still reaches its left limit.
+    // Close that run before beginning the independent outgoing one. This
+    // prevents the artificial exterior neighbor from splitting the ramp.
+    for j, term in terms {
+      let enters = self.ranks[j] == before &&
+        !(rising && term.vertical(x, true))
+      let exits = self.ranks[j] == after &&
+        !(falling && term.vertical(x, false))
+      let count = if enters { self.runs[j] + 1 } else { 0 }
+      self.runs[j] = if !exits { 0 } else if enters { count } else { 1 }
+      if count >= 3 && grades[point - 1] > 0.0 {
+        if term.linear_side(axis[point - 2], axis[point], implication) {
+          skip = true
+        } else if !tiny && term.cut_at(axis[point - 1]) is Some(boundary) {
+          // Never break a tie between incompatible cuts by iteration order.
+          if cut is Some(previous) && previous != boundary {
+            ambiguous = true
+          }
+          cut = Some(boundary)
         }
-        cut = Some(boundary)
       }
     }
   }
   if point > 0 {
     let prev = self.knots[point - 1]
-    let continuous = prev.incoming == grades[point - 1] &&
-      prev.outgoing == grades[point - 1]
+    let continuous = prev.incoming.value == grades[point - 1] &&
+      prev.outgoing.value == grades[point - 1]
     self.knots[point - 1] = {
       skip: skip && continuous,
       incoming: prev.incoming,
@@ -926,7 +1140,8 @@ fn System::mamdani_evaluate(
   if resolution < 2 {
     return Err(InvalidResolution)
   }
-  let activations = match self.activations(values) {
+  let tails = Array()
+  let activations = match self.evaluate_rules(values, Some(tails)) {
     Err(error) => return Err(error)
     Ok(result) => result
   }
@@ -973,6 +1188,7 @@ fn System::mamdani_evaluate(
             Some(found) => found
           }
           let actual = activations[rule_index].weighted_grade
+          let residue = if tiny { 0.0 } else { tails[rule_index] }
           let firing = if tiny {
             relative_strength(
               activations[rule_index],
@@ -1010,12 +1226,92 @@ fn System::mamdani_evaluate(
               Ok(result) => firing_loss = result.loss
             }
           }
-          let plateau = if level == 1.0 &&
-            !firing_loss.is_inf() &&
-            implication is MinimumImplication {
-            near_unit_cut(set, output, firing_loss)
+          let geometric_loss = firing_loss
+          let exact_firing = if !tiny &&
+            firing > 0.0 &&
+            // A rounded unit still needs the same reconstruction as a
+            // scaled copy of the premise on the other side of an area gap.
+            (defuzzification is Bisector || defuzzification is MeanOfMaximum) {
+            self.firing_correction(self.rules[rule_index], values, firing)
           } else {
-            maximum_interval(set, output, level, implication, defuzzification)
+            None
+          }
+          // Reconstruct the entire premise, not just its last operation.
+          // A representable deficit is already included in this fraction,
+          // whether the factor was attached as a weight or nested in AND.
+          // A subnormal complement has already lost precision; in that
+          // range use the log even before exp rounds all the way to zero.
+          if exact_firing is Some(_) && @math.exp(firing_loss) >= min_normal {
+            firing_loss = -1.0 / 0.0
+          }
+          // Compare the corrected weighted value, not the raw premise.
+          // Equivalent ramps may reach the same cap via different weights;
+          // assigning a tail to only the nearly saturated side breaks ties.
+          let firing_tail = if defuzzification is MeanOfMaximum &&
+            exact_firing is Some(cap) {
+            (cap - rational(firing)).approx()
+          } else {
+            0.0
+          }
+          // The plateau must use the same cap as the peak comparison.
+          // Sequential OR can lose much of its remaining complement even
+          // before the final step rounds the activation to one.
+          let mut cut_loss = if level != 1.0 {
+            -1.0 / 0.0
+          } else if exact_firing is Some(cap) && cap.n < cap.d {
+            let gap = (rational(1.0) - cap).approx()
+            if gap >= min_normal {
+              @math.ln(gap)
+            } else {
+              cap.log_gap().approx()
+            }
+          } else {
+            geometric_loss
+          }
+          if defuzzification is MeanOfMaximum &&
+            implication is MinimumImplication &&
+            level < 1.0 &&
+            1.0 - level < 1.0 / 1024.0 &&
+            (set.shape is Sigmoid(_, _) || set.shape is Gaussian(_, _)) {
+            let deficit = 1.0 - level - firing_tail
+            if deficit > 0.0 {
+              cut_loss = @math.ln(deficit)
+            }
+          }
+          let edge_cut = if defuzzification is MeanOfMaximum &&
+            implication is MinimumImplication &&
+            !tiny &&
+            level > 0.0 &&
+            set.outer_top(output.minimum, output.maximum) is Some(edge) {
+            // At a saturating endpoint even the gap between two deficits
+            // can underflow. Recover the ratio before converting to Double.
+            let geometric = if level == 1.0 && set.membership(edge) == 1.0 {
+              self.firing_correction(
+                self.rules[rule_index],
+                values,
+                firing,
+                extended=true,
+              )
+            } else {
+              exact_firing
+            }
+            set.endpoint_cut(output, edge, level, geometric)
+          } else {
+            None
+          }
+          let plateau = if edge_cut is Some(span) {
+            Some((span.lo, span.hi))
+          } else if implication is MinimumImplication &&
+            !tiny &&
+            (level < 1.0 || !cut_loss.is_inf()) &&
+            set.cap_outside(output, level, exact_firing) {
+            None
+          } else if !cut_loss.is_inf() && implication is MinimumImplication {
+            near_unit_cut(set, output, cut_loss, level < 1.0)
+          } else {
+            maximum_interval(
+              set, output, level, implication, defuzzification, exact_firing,
+            )
           }
           // An isolated vertical contact has no interior mass for area methods.
           let contact = match set.shape {
@@ -1039,7 +1335,8 @@ fn System::mamdani_evaluate(
             }
             if defuzzification is MeanOfMaximum {
               let peak = consequent_peak(
-                set, output, firing, firing_loss, implication, plateau, unit,
+                set, output, firing, residue, firing_loss, exact_firing, implication,
+                plateau, unit, cut_loss, firing_tail, edge_cut,
               )
               if peak.height > 0.0 {
                 top = Some(peak.span)
@@ -1052,8 +1349,11 @@ fn System::mamdani_evaluate(
           let grades = Array()
           terms.push({
             set,
+            residue,
+            exact_firing,
             firing,
             firing_loss,
+            firing_tail,
             plateau,
             top,
             omit: contact && !(defuzzification is MeanOfMaximum),
@@ -1084,7 +1384,7 @@ fn System::mamdani_evaluate(
     let sampled_union = defuzzification is MeanOfMaximum &&
       aggregation is ProbabilisticAggregation &&
       peaks.length() > 1 &&
-      !peaks.iter().any(p => p.height == 1.0 && p.log_loss.is_inf())
+      !peaks.iter().any(p => p.rank.n == p.rank.d && p.log_loss.is_inf())
     let samples = Array()
     // S(a,b) = 1 - (1-a)(1-b) is associative over reals but not in
     // floating point. Reduce each column in a canonical order, not rule
@@ -1092,6 +1392,7 @@ fn System::mamdani_evaluate(
     let column = Array()
     let losses = Array()
     let shortfalls = Array()
+    let corrections = Array()
     let mass : MassSweep = {
       ranks: Array(),
       runs: if defuzzification is Bisector {
@@ -1108,6 +1409,7 @@ fn System::mamdani_evaluate(
       column.clear()
       losses.clear()
       shortfalls.clear()
+      corrections.clear()
       mass.ranks.clear()
       let mut best = 0.0
       for term in terms {
@@ -1141,6 +1443,21 @@ fn System::mamdani_evaluate(
                 } else {
                   common = span_of(output.maximum, output.minimum)
                 }
+                let correction = if implication is MinimumImplication &&
+                  term.plateau is Some((left, right)) &&
+                  x >= left &&
+                  x <= right {
+                  term.firing_tail
+                } else {
+                  term.set.implied_tail(
+                    x,
+                    term.firing,
+                    term.firing_tail,
+                    implication,
+                    implied,
+                  )
+                }
+                corrections.push((implied, correction))
                 let single_loss = if implied == term.firing {
                   let shape_loss = if implication is ProductImplication ||
                     implied == 1.0 {
@@ -1180,21 +1497,16 @@ fn System::mamdani_evaluate(
           grade = or_probabilistic(grade, g)
         }
         if sampled_union {
-          samples.push(union_sample(column, losses, shortfalls, common))
+          samples.push(
+            union_sample(column, losses, shortfalls, common, corrections),
+          )
         }
       }
       aggregate_grades[point] = grade
       if defuzzification is Bisector {
-        // A probability union of overlapping terms is not a linear ramp.
-        let surface = if aggregation is ProbabilisticAggregation &&
-          column.length() > 1 {
-          -1.0
-        } else {
-          best
-        }
         mass.advance(
-          terms, axis, aggregate_grades, point, surface, implication, tiny, aggregation,
-          unit,
+          terms, axis, aggregate_grades, point, best, column, implication, tiny,
+          aggregation, unit,
         )
       }
     }
@@ -1206,6 +1518,11 @@ fn System::mamdani_evaluate(
         peaks,
         samples,
         mass.knots,
+        if tiny || (!(defuzzification is Bisector) && !sampled_union) {
+          None
+        } else {
+          Some({ terms, implication, aggregation, })
+        },
       ) {
       Err(ZeroArea) => return Err(NoMembershipArea)
       Err(GradeOutOfRange) => return Err(ValueOutsideUnitInterval)
@@ -1285,15 +1602,48 @@ fn add_shape_knots(
 }
 
 ///|
+// On a strictly monotone branch the constrained maximum is attained at
+// just one endpoint. A cap equal to that forward value changes nothing;
+// inverting the rounded grade would manufacture a tiny plateau instead.
+fn FuzzySet::outer_top(self : FuzzySet, lo : Double, hi : Double) -> Double? {
+  match self.shape {
+    Sigmoid(k, _) => Some(if k > 0.0 { hi } else { lo })
+    Gaussian(c, _) if c <= lo => Some(lo)
+    Gaussian(c, _) if c >= hi => Some(hi)
+    _ => None
+  }
+}
+
+///|
 // A minimum cap strictly below one may round to one. Compute the narrow
 // plateau from its log deficit rather than treating it as an exact unit cut.
+fn gaussian_cut_radius(spread : Double, loss : Double) -> Double {
+  if loss < -37.0 {
+    spread * (@math.exp(0.5 * loss) * 1.4142135623730951)
+  } else {
+    spread * @math.pow(-2.0 * @math.ln_1p(-@math.exp(loss)), 0.5)
+  }
+}
+
+///|
 fn near_unit_cut(
   set : FuzzySet,
   output : LinguisticVariable,
   loss : Double,
+  visible : Bool,
 ) -> (Double, Double)? {
   let min = output.minimum
   let max = output.maximum
+  if set.outer_top(min, max) is Some(edge) {
+    let edge_loss = if visible {
+      @math.ln(set.complement(edge))
+    } else {
+      set.log_complement(edge)
+    }
+    if loss <= edge_loss {
+      return None
+    }
+  }
   let delta = @math.exp(loss)
   let (lo, hi) = match set.shape {
     Sigmoid(slope, center) => {
@@ -1311,8 +1661,7 @@ fn near_unit_cut(
       }
     }
     Gaussian(center, spread) => {
-      // sqrt(2*delta) is accurate to a rounding step in this range.
-      let radius = spread * (@math.exp(0.5 * loss) * 1.4142135623730951)
+      let radius = gaussian_cut_radius(spread, loss)
       (center - radius, center + radius)
     }
     Triangle(a, b, c) => (b - (b - a) * delta, b + (c - b) * delta)
@@ -1329,6 +1678,33 @@ fn near_unit_cut(
 }
 
 ///|
+// If the top of a linear shape is outside the domain, its constrained
+// maximum is at one endpoint. Compare the cap before rounding a crossing:
+// a point just outside the domain can round onto the endpoint and must
+// not change either its rank or the area of the adjacent segment.
+fn FuzzySet::cap_outside(
+  self : FuzzySet,
+  output : LinguisticVariable,
+  level : Double,
+  exact : Ratio?,
+) -> Bool {
+  let lo = output.minimum
+  let hi = output.maximum
+  let edge = match self.shape {
+    Triangle(_, b, _) | Trapezoid(_, b, _, _) | RightShoulder(_, b) if b > hi =>
+      hi
+    Triangle(_, c, _) | Trapezoid(_, _, c, _) | LeftShoulder(c, _) if c < lo =>
+      lo
+    _ => return false
+  }
+  let cap = match exact {
+    Some(h) => h
+    None => rational(level)
+  }
+  cap.larger(self.linear_grade(edge, coordinate_ratio(edge)))
+}
+
+///|
 // The closed cut describes where a rule reaches its firing strength.
 // Product implication scales the natural top instead of clipping it.
 fn maximum_interval(
@@ -1337,6 +1713,7 @@ fn maximum_interval(
   firing : Double,
   implication : Implication,
   strategy : Defuzzification,
+  exact_firing : Ratio?,
 ) -> (Double, Double)? {
   let linear = match set.shape {
     Triangle(_, _, _)
@@ -1351,7 +1728,29 @@ fn maximum_interval(
     linear
   if (strategy is MeanOfMaximum || linear_cut) && firing > 0.0 {
     let level = if implication is MinimumImplication { firing } else { 1.0 }
-    match set.alpha_cut(level, output.minimum, output.maximum) {
+    if linear && level < 1.0 {
+      let h = match exact_firing {
+        Some(f) => f
+        None => rational(level)
+      }
+      let (lo, hi) = match set.shape {
+        Triangle(a, b, c) => (linear_contact(a, b, h), linear_contact(c, b, h))
+        Trapezoid(a, b, c, d) =>
+          (linear_contact(a, b, h), linear_contact(d, c, h))
+        LeftShoulder(a, b) => (output.minimum, linear_contact(b, a, h))
+        RightShoulder(a, b) => (linear_contact(a, b, h), output.maximum)
+        _ => return None
+      }
+      let a = or_max(lo, output.minimum)
+      let b = and_min(hi, output.maximum)
+      return if a <= b { Some((a, b)) } else { None }
+    }
+    if level < 1.0 &&
+      set.outer_top(output.minimum, output.maximum) is Some(edge) &&
+      level >= set.membership(edge) {
+      return None
+    }
+    match set.cut(level, output.minimum, output.maximum, true) {
       Ok(interval) => interval
       Err(_) => None
     }
@@ -1366,26 +1765,88 @@ fn maximum_interval(
 priv struct PeakSpan {
   lo : Double
   hi : Double
-  left : Double
-  right : Double
+  // All endpoints use the same coordinate basis, even across different
+  // rules. Keep their fractional offsets through intersection and union.
+  left : Ratio
+  right : Ratio
 }
 
 ///|
+let zero_offset : Ratio = { n: 0N, d: 1N, }
+
+///|
 fn span_of(lo : Double, hi : Double) -> PeakSpan {
-  { lo, hi, left: 0.0, right: 0.0, }
+  { lo, hi, left: zero_offset, right: zero_offset, }
+}
+
+///|
+// Measure from the constrained peak rather than subtracting two rounded
+// inverse-function coordinates. The logit difference is a sum of log1p
+// terms. For a Gaussian, rationalize the difference of the two radii.
+fn FuzzySet::endpoint_cut(
+  self : FuzzySet,
+  output : LinguisticVariable,
+  edge : Double,
+  level : Double,
+  exact : Ratio?,
+) -> PeakSpan? {
+  let cap = match exact {
+    Some(c) => c
+    None => rational(level)
+  }
+  let peak = self.nonlinear_grade(edge, false, extended=true)
+  guard cap.n > 0N && peak.larger(cap) else { return None }
+  let diff = peak - cap
+  let change = @math.ln_1p((diff * ratio(cap.d, cap.n)).approx())
+  let width = match self.shape {
+    Sigmoid(k, _) => {
+      guard peak.n < peak.d else { return None }
+      let relative = diff * ratio(peak.d, peak.d - peak.n)
+      (change + @math.ln_1p(relative.approx())) / k.abs()
+    }
+    Gaussian(center, spread) => {
+      let z = gaussian_z(edge, center, spread).abs()
+      let delta = 2.0 * change
+      spread * (delta / (@math.pow(z * z + delta, 0.5) + z))
+    }
+    _ => return None
+  }
+  guard finite(width) && width > 0.0 else { return None }
+  let lo = output.minimum
+  let hi = output.maximum
+  if width >= hi - lo {
+    return Some(span_of(lo, hi))
+  }
+  if edge == lo {
+    let end = lo + width
+    let right = coordinate_ratio(lo) + rational(width) - coordinate_ratio(end)
+    Some({ lo, hi: end, left: zero_offset, right, })
+  } else {
+    let start = hi - width
+    let left = coordinate_ratio(hi) - rational(width) - coordinate_ratio(start)
+    Some({ lo: start, hi, left, right: zero_offset, })
+  }
 }
 
 ///|
 fn PeakSpan::intersection(self : PeakSpan, p : PeakSpan) -> PeakSpan {
   let left = if self.lo == p.lo {
-    or_max(self.left, p.left)
+    if self.left.larger(p.left) {
+      self.left
+    } else {
+      p.left
+    }
   } else if self.lo > p.lo {
     self.left
   } else {
     p.left
   }
   let right = if self.hi == p.hi {
-    and_min(self.right, p.right)
+    if self.right.larger(p.right) {
+      p.right
+    } else {
+      self.right
+    }
   } else if self.hi < p.hi {
     self.right
   } else {
@@ -1395,37 +1856,15 @@ fn PeakSpan::intersection(self : PeakSpan, p : PeakSpan) -> PeakSpan {
 }
 
 ///|
-// Recover the low bits of a clipped linear boundary relative to its
-// public coordinate. The expansion avoids both cancellation near zero
-// and a lost sub-ulp interval after translating the same ramp.
-fn cut_offset(
-  zero : Double,
-  top : Double,
-  h : Double,
-  delta : Double,
-  x : Double,
-) -> Double {
-  if h == 1.0 {
-    return top - x + (zero - top) * delta
-  }
-  let parts = Array()
-  balance_add(parts, zero)
-  balance_add(parts, -x)
-  balance_product(parts, top, h)
-  balance_product(parts, -zero, h)
-  let mut offset = 0.0
-  for part in parts {
-    offset = offset + part
-  }
-  offset
-}
-
-///|
+// The same vertex may bound two distinct rules, or both ends of one
+// microscopic plateau. Compute its correction before any conversion to
+// Double. A shared decimal-to-binary offset must not change the width.
 fn peak_span(
   set : FuzzySet,
   output : LinguisticVariable,
   h : Double,
   loss : Double,
+  exact_firing : Ratio?,
   lo : Double,
   hi : Double,
 ) -> PeakSpan {
@@ -1433,34 +1872,61 @@ fn peak_span(
     return span_of(lo, hi)
   }
   let delta = if h == 1.0 { @math.exp(loss) } else { 1.0 - h }
+  // A true 1/3 cut at a vertex must not gain a tiny width from 1/3's
+  // representation. A real nonzero sub-ulp width must still count.
+  let offset = (zero, top, x) => {
+    let cap = match exact_firing {
+      Some(f) => f
+      None if h == 1.0 => rational(1.0) - rational(delta)
+      None => rational(h)
+    }
+    let base = coordinate_ratio(zero)
+    base + (coordinate_ratio(top) - base) * cap - coordinate_ratio(x)
+  }
+  let shift_at = (center, shift, x) => {
+    if finite(shift) {
+      coordinate_ratio(center) + rational(shift) - coordinate_ratio(x)
+    } else {
+      zero_offset
+    }
+  }
   let (left, right) = match set.shape {
-    Triangle(a, b, d) =>
-      (cut_offset(a, b, h, delta, lo), cut_offset(d, b, h, delta, hi))
-    Trapezoid(a, b, c, d) =>
-      (cut_offset(a, b, h, delta, lo), cut_offset(d, c, h, delta, hi))
-    LeftShoulder(a, b) => (0.0, cut_offset(b, a, h, delta, hi))
-    RightShoulder(a, b) => (cut_offset(a, b, h, delta, lo), 0.0)
+    Triangle(a, b, d) => (offset(a, b, lo), offset(d, b, hi))
+    Trapezoid(a, b, c, d) => (offset(a, b, lo), offset(d, c, hi))
+    LeftShoulder(a, b) => (zero_offset, offset(b, a, hi))
+    RightShoulder(a, b) => (offset(a, b, lo), zero_offset)
     Gaussian(center, spread) => {
       let radius = if h == 1.0 {
-        spread * (@math.exp(0.5 * loss) * 1.4142135623730951)
+        gaussian_cut_radius(spread, loss)
       } else {
         spread * @math.pow(-2.0 * @math.ln(h), 0.5)
       }
-      (center - lo - radius, center - hi + radius)
+      (shift_at(center, -radius, lo), shift_at(center, radius, hi))
     }
-    _ => (0.0, 0.0)
+    Sigmoid(slope, center) => {
+      let logit = if h == 1.0 {
+        @math.ln_1p(-delta) - loss
+      } else {
+        sigmoid_logit(h)
+      }
+      let shift = logit / slope
+      if slope > 0.0 {
+        (shift_at(center, shift, lo), zero_offset)
+      } else {
+        (zero_offset, shift_at(center, shift, hi))
+      }
+    }
+    Singleton(_) => (zero_offset, zero_offset)
   }
-  let left = if !finite(left) ||
-    (lo == output.minimum && left < 0.0) ||
-    (lo == output.maximum && left > 0.0) {
-    0.0
+  let left = if (lo == output.minimum && left.n < 0N) ||
+    (lo == output.maximum && left.n > 0N) {
+    zero_offset
   } else {
     left
   }
-  let right = if !finite(right) ||
-    (hi == output.maximum && right > 0.0) ||
-    (hi == output.minimum && right < 0.0) {
-    0.0
+  let right = if (hi == output.maximum && right.n > 0N) ||
+    (hi == output.minimum && right.n < 0N) {
+    zero_offset
   } else {
     right
   }
@@ -1473,6 +1939,7 @@ fn peak_span(
 // equally rounded samples alone cannot prove an interval is flat.
 priv struct PeakRegion {
   height : Double
+  rank : Ratio
   log_loss : Double
   span : PeakSpan
 }
@@ -1532,6 +1999,44 @@ fn FuzzySet::log_complement(self : FuzzySet, x : Double) -> Double {
 }
 
 ///|
+// Signed residual of a near-unit factor. An exact unit or a value
+// rounded to one uses the separate logarithmic shortfall instead.
+fn FuzzySet::implied_tail(
+  self : FuzzySet,
+  x : Double,
+  firing : Double,
+  firing_tail : Double,
+  implication : Implication,
+  height : Double,
+) -> Double {
+  if firing_tail == 0.0 &&
+    !(self.shape is Sigmoid(_, _)) &&
+    !(self.shape is Gaussian(_, _)) {
+    return 0.0
+  }
+  let g = self.membership(x)
+  let tail = if g < 1.0 && 1.0 - g < 1.0 / 1024.0 {
+    1.0 - g - self.complement(x)
+  } else {
+    0.0
+  }
+  if implication is MinimumImplication {
+    if g == firing {
+      and_min(tail, firing_tail)
+    } else if height == firing {
+      firing_tail
+    } else {
+      tail
+    }
+  } else if firing_tail == 0.0 && tail == 0.0 {
+    0.0
+  } else {
+    let p = firing * g
+    p - height + (product_tail(firing, g, p) + g * firing_tail + firing * tail)
+  }
+}
+
+///|
 fn clipped_height(firing : Double, grade : Double, unit : Double) -> Double {
   if grade == 0.0 {
     0.0
@@ -1547,20 +2052,40 @@ fn consequent_peak(
   set : FuzzySet,
   output : LinguisticVariable,
   firing : Double,
+  residue : Double,
   firing_loss : Double,
+  exact_firing : Ratio?,
   implication : Implication,
   cut : (Double, Double)?,
   unit : Double,
+  cut_loss : Double,
+  firing_tail : Double,
+  edge_cut : PeakSpan?,
 ) -> PeakRegion {
   // An attained height has zero deficit, i.e. log(0) = -infinity.
   let exact = -1.0 / 0.0
   if cut is Some((lo, hi)) {
-    let span = if implication is MinimumImplication && unit == 1.0 {
-      peak_span(set, output, firing, firing_loss, lo, hi)
+    let span = if edge_cut is Some(actual) {
+      actual
+    } else if implication is MinimumImplication && unit == 1.0 {
+      if !cut_loss.is_inf() {
+        peak_span(set, output, 1.0, cut_loss, exact_firing, lo, hi)
+      } else {
+        peak_span(set, output, firing, firing_loss, exact_firing, lo, hi)
+      }
     } else {
       span_of(lo, hi)
     }
-    return { height: firing, log_loss: @math.ln(firing) + firing_loss, span, }
+    let rank = match exact_firing {
+      Some(cap) => cap
+      None => rational(firing)
+    }
+    return {
+      height: rank.approx(),
+      rank,
+      log_loss: @math.ln(firing) + firing_loss,
+      span,
+    }
   }
   let x = match set.shape {
     Sigmoid(slope, _) =>
@@ -1581,19 +2106,50 @@ fn consequent_peak(
   let grade = set.membership(x)
   let height = match implication {
     MinimumImplication => clipped_height(firing, grade, unit)
-    ProductImplication => firing * grade
+    ProductImplication =>
+      product_height(firing, residue, set.grade_pair(x, false))
   }
   // A rounded 1 is not an attained 1 (e.g. a sigmoid tail). Compare
   // representable deficits before treating two such maxima as equal.
   let log_loss = if grade == 1.0 {
-    @math.ln(firing) +
-    implied_loss(firing_loss, set.log_complement(x), implication)
+    // peak_grade already contains every normal complement. Only a
+    // hidden deficit can still distinguish two equal rational ranks.
+    let shape_loss = if unit == 1.0 && set.complement(x) >= min_normal {
+      exact
+    } else {
+      set.log_complement(x)
+    }
+    @math.ln(firing) + implied_loss(firing_loss, shape_loss, implication)
   } else if implication is ProductImplication {
     @math.ln(height) + firing_loss
   } else {
     exact
   }
-  { height, log_loss, span: span_of(x, x), }
+  // The same ramp can be a premise in one rule and a clipped output in
+  // another. Rank both products before rounding either of their factors.
+  if unit == 1.0 && grade > 0.0 {
+    let cap = match exact_firing {
+      Some(f) => f
+      None => rational(firing)
+    }
+    let g = set.peak_grade(x, coordinate_ratio(x))
+    let rank = if implication is ProductImplication {
+      cap * g
+    } else if cap.larger(g) {
+      g
+    } else {
+      cap
+    }
+    let h = rank.approx()
+    return { height: h, rank, log_loss, span: span_of(x, x), }
+  }
+  let tail = set.implied_tail(x, firing, firing_tail, implication, height)
+  {
+    height,
+    rank: rational(height) + rational(tail),
+    log_loss,
+    span: span_of(x, x),
+  }
 }
 
 ///|
@@ -1602,7 +2158,13 @@ fn consequent_peak(
 fn region_mean(regions : Array[PeakSpan]) -> Double {
   regions.sort_by((a, b) => {
     if a.lo == b.lo {
-      a.left.compare(b.left)
+      if a.left.larger(b.left) {
+        1
+      } else if b.left.larger(a.left) {
+        -1
+      } else {
+        0
+      }
     } else {
       a.lo.compare(b.lo)
     }
@@ -1619,17 +2181,22 @@ fn region_mean(regions : Array[PeakSpan]) -> Double {
     i = i + 1
     while i < regions.length() {
       let next = regions[i]
-      if next.lo > last.hi || (next.lo == last.hi && next.left > last.right) {
+      if next.lo > last.hi ||
+        (next.lo == last.hi && next.left.larger(last.right)) {
         break
       }
-      if next.hi > last.hi || (next.hi == last.hi && next.right > last.right) {
+      if next.hi > last.hi ||
+        (next.hi == last.hi && next.right.larger(last.right)) {
         last = next
       }
       i = i + 1
     }
-    let width = last.hi - start + (last.right - first.left)
+    let width = (coordinate_ratio(last.hi) -
+    coordinate_ratio(start) +
+    last.right -
+    first.left).approx()
     if width > 0.0 {
-      let mid = start + (first.left + 0.5 * width)
+      let mid = start + (first.left.approx() + 0.5 * width)
       if span == 0.0 {
         mean = mid
       } else {
@@ -1656,18 +2223,13 @@ priv struct UnionSample {
   residue : Double
   log_loss : Double
   span : PeakSpan
+  combined : Bool
 }
 
 ///|
-// S(u,g) = u*(1-g)+g. Keep the low bits of the product and sum for
-// ranking only: rounding a column to Double can merge two distant peaks.
-// The public trace still uses the ordinary probability-union reduction.
-fn union_sample(
-  column : Array[Double],
-  losses : Array[Double],
-  shortfalls : Array[Double],
-  span : PeakSpan,
-) -> UnionSample {
+// S(u,g) = u*(1-g)+g. Retain product and sum remainders for both
+// area and peak comparisons, independently of the public trace.
+fn union_parts(column : Array[Double]) -> Array[Double] {
   let mut parts = Array()
   let mut next = Array()
   for g in column {
@@ -1681,6 +2243,29 @@ fn union_sample(
     parts = next
     next = tmp
   }
+  parts
+}
+
+///|
+fn union_sample(
+  column : Array[Double],
+  losses : Array[Double],
+  shortfalls : Array[Double],
+  span : PeakSpan,
+  corrections : Array[(Double, Double)],
+) -> UnionSample {
+  // Transport residuals through S(a,b) in canonical order. A covered
+  // contribution must not bias a peak which it cannot change.
+  let mut tail = 0.0
+  if corrections.iter().any(c => c.1 != 0.0) {
+    corrections.sort()
+    let mut remaining = 1.0
+    for c in corrections {
+      tail = tail * (1.0 - c.0 - c.1) + remaining * c.1
+      remaining *= 1.0 - c.0
+    }
+  }
+  let parts = union_parts(column)
   if losses.length() > 2 {
     losses.sort()
   }
@@ -1705,6 +2290,9 @@ fn union_sample(
   if !log_loss.is_inf() {
     balance_add(parts, -@math.exp(log_loss))
   }
+  if tail != 0.0 {
+    balance_add(parts, tail)
+  }
   let mut height = 0.0
   for p in parts {
     height = height + p
@@ -1717,7 +2305,7 @@ fn union_sample(
   if height == 1.0 && residue == 0.0 {
     log_loss = complement
   }
-  { height, residue, log_loss, span, }
+  { height, residue, log_loss, span, combined: column.length() > 1, }
 }
 
 ///|
@@ -1739,23 +2327,35 @@ fn controller_value(
   peaks : Array[PeakRegion],
   samples : Array[UnionSample],
   mass_knots : Array[MassKnot],
+  model : MassModel?,
 ) -> Result[Double, SampleError] {
   if !(strategy is MeanOfMaximum) {
-    return sampled_value(axis, grades, strategy, mass_knots)
+    return sampled_value(axis, grades, strategy, mass_knots, model)
   }
   let regions = Array()
   let mut peak = 0.0
   let mut best_log_loss = 0.0
-  if samples.length() == 0 {
+  // Overlap below both tops cannot affect their order. Compare those
+  // peaks analytically, just as for a union with disjoint supports.
+  let mut highest = 0.0
+  for sample in samples {
+    highest = or_max(highest, sample.height)
+  }
+  if !samples
+    .iter()
+    .any(s => s.combined && (s.height - highest).abs() <= highest * 1.0e-14) {
     // max_i f_i reaches its maximum on the union of all winning regions.
     // A probabilistic union reaches one exactly where some rule reaches one.
+    let mut best_rank = rational(0.0)
     for p in peaks {
-      if p.height > peak || (p.height == peak && p.log_loss < best_log_loss) {
+      if p.rank.larger(best_rank) ||
+        (!best_rank.larger(p.rank) && p.log_loss < best_log_loss) {
+        best_rank = p.rank
         peak = p.height
         best_log_loss = p.log_loss
         regions.clear()
       }
-      if p.height == peak && p.log_loss == best_log_loss {
+      if !best_rank.larger(p.rank) && p.log_loss == best_log_loss {
         regions.push(p.span)
       }
     }
@@ -1775,15 +2375,92 @@ fn controller_value(
     if peak == 0.0 {
       return Err(ZeroArea)
     }
+    // Recheck competing columns with the same arithmetic on both sides of
+    // the rule boundary. Closeness requests a comparison, never a tie.
+    let winners = samples.map(s => s.compare_peak(best) == 0)
+    if model is Some(m) {
+      // Firing losses are not global: a zero term contributes nothing,
+      // and minimum implication can hide a premise's entire shortfall.
+      // Compare exact nominal heights with only the surviving deficit of
+      // this column. Keep its log as a tiebreaker even below exp's range.
+      let mut high = rational(0.0)
+      let mut best_loss = rational(0.0)
+      let selected : Array[Int32] = []
+      let hidden = Array()
+      let relative = Array()
+      let mut best_relative = 0.0
+      for i, sample in samples {
+        winners[i] = false
+        if (sample.height - peak).abs() <= peak * 1.0e-14 {
+          hidden.clear()
+          relative.clear()
+          let h = m.height(
+            axis[i],
+            coordinate_ratio(axis[i]),
+            None,
+            hidden~,
+            relative~,
+          )
+          // Keep the log of unrepresentable factors separate from the
+          // exact product of all the other complements. In particular,
+          // log(1/2)+log(1/2) added to a large loss must not break a tie
+          // with log(1/4) added to that same loss.
+          let mut loss = rational(0.0)
+          for q in hidden {
+            loss = loss + rational(q)
+          }
+          relative.sort()
+          let mut remainder = -1.0 / 0.0
+          for q in relative {
+            remainder = q + @math.ln_1p(@math.exp(remainder - q))
+          }
+          let order = if (loss.n == best_loss.n && loss.d == best_loss.d) ||
+            h.n >= h.d ||
+            high.n >= high.d {
+            if h.larger(high) {
+              1
+            } else if high.larger(h) {
+              -1
+            } else {
+              best_relative.compare(remainder)
+            }
+          } else {
+            // The log-only premises were rounded once after combining
+            // their factors. Compare at that same precision on both sides.
+            let left = loss + h.log_gap()
+            let right = best_loss + high.log_gap()
+            if right.approx() > left.approx() {
+              1
+            } else if left.approx() > right.approx() {
+              -1
+            } else {
+              0
+            }
+          }
+          if order > 0 {
+            high = h
+            best_loss = loss
+            best_relative = remainder
+            selected.clear()
+          }
+          if order >= 0 {
+            selected.push(i)
+          }
+        }
+      }
+      for i in selected {
+        winners[i] = true
+      }
+    }
     // Even several rules can share one true maximizer. A neighboring
     // sample rounded to the same height must not stretch it into a plateau.
     // Each left endpoint is already an axis knot; include it just once.
     for i, sample in samples {
-      if sample.compare_peak(best) == 0 {
+      if winners[i] {
         if sample.span.lo > sample.span.hi ||
           (
             sample.span.lo == sample.span.hi &&
-            sample.span.left > sample.span.right
+            sample.span.left.larger(sample.span.right)
           ) {
           // Competing non-coincident tops: use the sampled curve below.
           regions.clear()
@@ -1799,9 +2476,9 @@ fn controller_value(
     }
     let mut i = 0
     while i < grades.length() {
-      if samples[i].compare_peak(best) == 0 {
+      if winners[i] {
         let start = axis[i]
-        while i + 1 < grades.length() && samples[i + 1].compare_peak(best) == 0 {
+        while i + 1 < grades.length() && winners[i + 1] {
           i = i + 1
         }
         regions.push(span_of(start, axis[i]))
@@ -1852,6 +2529,66 @@ fn exterior_neighbor(x : Double, above : Bool) -> Double {
 }
 
 ///|
+// Exact integer grid weights avoid rounding an intermediate step or span.
+fn grid_position(
+  minimum : Double,
+  maximum : Double,
+  i : Double,
+  count : Double,
+) -> Double {
+  // Use the same decimal endpoint scale as ramp_pair before rounding a
+  // generated coordinate. A binary midpoint can otherwise miss a singleton
+  // or even break the equality of two opposing linear grades.
+  let bound = or_max(minimum.abs(), maximum.abs())
+  let mut d = 1.0
+  while d <= 1.0e15 && bound * d <= 1.0e15 {
+    let left = @math.round(minimum * d)
+    let right = @math.round(maximum * d)
+    if left / d == minimum && right / d == maximum {
+      if count * d <= 4503599627370496.0 &&
+        bound * d * count <= 4503599627370496.0 {
+        return (left * (count - i) + right * i) / (d * count)
+      }
+      break
+    }
+    d *= 10.0
+  }
+  let scale = if bound > 1.0e285 { 1125899906842624.0 } else { 1.0 }
+  let a = minimum / scale
+  let b = maximum / scale
+  let l = a * (count - i)
+  let r = b * i
+  let (high, low) = compensated_add((l, 0.0), r)
+  let extra = (
+      coordinate_tail(minimum) * (count - i) + coordinate_tail(maximum) * i
+    ) /
+    scale
+  if extra != 0.0 && high.abs() <= (l.abs() + r.abs()) * 1.0e-8 {
+    let u = ratio(
+      BigInt::from_int64(i.to_int64()),
+      BigInt::from_int64(count.to_int64()),
+    )
+    let base = coordinate_ratio(minimum)
+    return (base + (coordinate_ratio(maximum) - base) * u).approx()
+  }
+  let residue = low +
+    (product_tail(a, count - i, l) + product_tail(b, i, r)) +
+    extra
+  quotient_pair((high, residue), (count, 0.0)).0 * scale
+}
+
+///|
+fn unit_position(lo : Double, hi : Double, u : Double) -> Double {
+  let (i, n) = weight_fraction(u)
+  if n > 1.0 {
+    grid_position(lo, hi, i, n)
+  } else {
+    let base = coordinate_ratio(lo)
+    (base + (coordinate_ratio(hi) - base) * rational(u)).approx()
+  }
+}
+
+///|
 // A uniform grid must include the exact requested endpoints and be representable
 // as strictly increasing Doubles. Reject precision collapse before evaluation.
 fn uniform_axis(
@@ -1869,7 +2606,9 @@ fn uniform_axis(
     return Err(InvalidResolution)
   }
   let axis = Array()
-  let step = (maximum - minimum) / (resolution - 1).to_double()
+  let count = (resolution - 1).to_double()
+  // Interpolate from the requested endpoints. A pre-rounded step can
+  // move a grid point off an exactly representable singleton.
   let mut index = 0
   while index < resolution {
     let x = if index == 0 {
@@ -1877,7 +2616,8 @@ fn uniform_axis(
     } else if index == resolution - 1 {
       maximum
     } else {
-      minimum + index.to_double() * step
+      let i = index.to_double()
+      grid_position(minimum, maximum, i, count)
     }
     if !finite(x) || x > maximum || (index > 0 && x <= axis[index - 1]) {
       return Err(InvalidResolution)
@@ -2301,6 +3041,15 @@ pub fn System::activations(
   self : System,
   values : Array[Double],
 ) -> Result[Array[RuleActivation], FuzzyError] {
+  self.evaluate_rules(values, None)
+}
+
+///|
+fn System::evaluate_rules(
+  self : System,
+  values : Array[Double],
+  tails : Array[Double]?,
+) -> Result[Array[RuleActivation], FuzzyError] {
   if values.length() != self.inputs.length() {
     return Err(InputCount(self.inputs.length(), values.length()))
   }
@@ -2321,12 +3070,16 @@ pub fn System::activations(
         weight=current_rule.weight,
       ) {
       Err(error) => return Err(error)
-      Ok(grade) =>
+      Ok(grade) => {
+        if tails is Some(t) {
+          t.push(grade.residue)
+        }
         result.push({
           rule_index: index,
           antecedent_grade: grade.raw,
           weighted_grade: grade.weighted,
         })
+      }
     }
     index = index + 1
   }
@@ -2360,7 +3113,7 @@ pub fn defuzzify(
   grades : Array[Double],
   strategy : Defuzzification,
 ) -> Result[Double, SampleError] {
-  sampled_value(axis, grades, strategy, [])
+  sampled_value(axis, grades, strategy, [], None)
 }
 
 ///|
@@ -2369,6 +3122,7 @@ fn sampled_value(
   grades : Array[Double],
   strategy : Defuzzification,
   mass_knots : Array[MassKnot],
+  model : MassModel?,
 ) -> Result[Double, SampleError] {
   match validate_samples(axis, grades) {
     Err(error) => return Err(error)
@@ -2417,7 +3171,9 @@ fn sampled_value(
       Ok((sum.0 + sum.1) / count.to_double() * extent)
     }
     Bisector =>
-      area_bisector(axis, grades, first, last, maximum, extent, mass_knots)
+      area_bisector(
+        axis, grades, first, last, maximum, extent, mass_knots, model,
+      )
     SampledCentroid => {
       // A positive common height factor does not change either abscissa.
       let grades = if maximum < 1.0e-100 {
@@ -2483,13 +3239,646 @@ fn balance_product(parts : Array[Double], x : Double, y : Double) -> Unit {
     return
   }
   let p = x * y
-  let sx = x * 134217729.0
-  let sy = y * 134217729.0
-  let a = sx - (sx - x)
-  let b = sy - (sy - y)
-  let low = (x - a) * (y - b) - (p - a * b - (x - a) * b - a * (y - b))
-  balance_add(parts, low)
+  balance_add(parts, product_tail(x, y, p))
   balance_add(parts, p)
+}
+
+///|
+fn split_high(x : Double) -> Double {
+  let scale = if x.abs() > 1.0e299 { 4294967296.0 } else { 1.0 }
+  let small = x / scale
+  let s = small * 134217729.0
+  let h = (s - (s - small)) * scale
+  if finite(h) {
+    h
+  } else {
+    x
+  }
+}
+
+///|
+fn product_tail(x : Double, y : Double, p : Double) -> Double {
+  let a = split_high(x)
+  let b = split_high(y)
+  let low = (x - a) * (y - b) - (p - a * b - (x - a) * b - a * (y - b))
+  if finite(low) {
+    low
+  } else {
+    0.0
+  }
+}
+
+///|
+fn MassHeight::accumulate(
+  self : MassHeight,
+  parts : Array[Double],
+  width : Double,
+  factor : Double,
+) -> Unit {
+  if width == 0.0 {
+    return
+  }
+  balance_product(parts, width, self.value * factor)
+  if self.rest is Some(low) {
+    for p in low {
+      balance_product(parts, width, p * factor)
+    }
+  }
+}
+
+///|
+// A linear ordinate such as 1/3 cannot be stored exactly in a Double or a
+// finite binary expansion. Revisit only ambiguous gaps with rational heights.
+// The floating-point fast path still locates the final sampled segment.
+priv struct Ratio {
+  n : BigInt
+  d : BigInt
+}
+
+///|
+fn ratio(n : BigInt, d : BigInt) -> Ratio {
+  if n == 0N {
+    return { n: 0N, d: 1N, }
+  }
+  let mut a = n.abs()
+  let mut b = d.abs()
+  while b != 0N {
+    let r = a % b
+    a = b
+    b = r
+  }
+  let divisor = if d < 0N { -a } else { a }
+  { n: n / divisor, d: d / divisor, }
+}
+
+///|
+fn rational(x : Double) -> Ratio {
+  if x == 0.0 {
+    return { n: 0N, d: 1N, }
+  }
+  let bits = x.abs().reinterpret_as_int64()
+  let exponent = (bits >> 52).to_int()
+  let frac = bits & 0x000fffffffffffffL
+  let significand = if exponent == 0 {
+    frac
+  } else {
+    frac + 0x0010000000000000L
+  }
+  let shift = if exponent == 0 { -1074 } else { exponent - 1075 }
+  let m = BigInt::from_int64(if x < 0.0 { -significand } else { significand })
+  if shift >= 0 {
+    { n: m << shift, d: 1N, }
+  } else {
+    ratio(m, 1N << -shift)
+  }
+}
+
+///|
+impl Add for Ratio with fn add(a, b) {
+  if a.n == 0N {
+    b
+  } else if b.n == 0N {
+    a
+  } else {
+    ratio(a.n * b.d + b.n * a.d, a.d * b.d)
+  }
+}
+
+///|
+impl Sub for Ratio with fn sub(a, b) {
+  ratio(a.n * b.d - b.n * a.d, a.d * b.d)
+}
+
+///|
+impl Mul for Ratio with fn mul(a, b) {
+  ratio(a.n * b.n, a.d * b.d)
+}
+
+///|
+fn Ratio::larger(self : Ratio, other : Ratio) -> Bool {
+  self.n * other.d > other.n * self.d
+}
+
+///|
+fn Ratio::approx(self : Ratio) -> Double {
+  if self.n == 0N {
+    return 0.0
+  }
+  // Round the quotient itself (ties to even), not two truncated operands.
+  // The same denominator may represent a small residual or a full coordinate.
+  let n = self.n.abs()
+  let d = self.d
+  let bits = n.bit_length() - d.bit_length()
+  let below = if bits >= 0 { n < d << bits } else { n << -bits < d }
+  let e = if below { bits - 1 } else { bits }
+  if e > 1023 {
+    return if self.n < 0N { -1.0 / 0.0 } else { 1.0 / 0.0 }
+  }
+  let shift = if e < -1022 { -1074 } else { e - 52 }
+  let numerator = if shift < 0 { n << -shift } else { n }
+  let denominator = if shift > 0 { d << shift } else { d }
+  let m = numerator / denominator
+  let twice = (numerator - m * denominator) << 1
+  let carry = if twice > denominator || (twice == denominator && m % 2N != 0N) {
+    1L
+  } else {
+    0L
+  }
+  let base = if e <= -1022 { 0L } else { (e + 1022).to_int64() << 52 }
+  let q = (base + m.to_int64() + carry).reinterpret_as_double()
+  if self.n < 0N {
+    -q
+  } else {
+    q
+  }
+}
+
+///|
+priv struct MassModel {
+  terms : Array[OutputTerm]
+  implication : Implication
+  aggregation : Aggregation
+}
+
+///|
+fn FuzzySet::ramp(self : FuzzySet, x : Double) -> (Double, Double)? {
+  match self.shape {
+    Triangle(a, b, _) | Trapezoid(a, b, _, _) | RightShoulder(a, b) if a < x &&
+      x < b => Some((a, b))
+    Triangle(_, c, d) | Trapezoid(_, _, c, d) | LeftShoulder(c, d) if c < x &&
+      x < d => Some((d, c))
+    _ => None
+  }
+}
+
+///|
+// Geometry in a controller comes from declared coordinates. Keep the same
+// decimal round-trip rule as the forward ramp. Raw sampled arrays, in
+// contrast, are integrated exactly as supplied and never use this conversion.
+fn coordinate_ratio(x : Double) -> Ratio {
+  match decimal_span(x, 0.0, 1.0) {
+    Some((n, d)) =>
+      ratio(BigInt::from_int64(n.to_int64()), BigInt::from_int64(d.to_int64()))
+    None => rational(x)
+  }
+}
+
+///|
+fn FuzzySet::linear_grade(self : FuzzySet, x : Double, at : Ratio) -> Ratio {
+  guard self.ramp(x) is Some((zero, top)) else {
+    return rational(self.membership(x))
+  }
+  let origin = coordinate_ratio(zero)
+  let span = coordinate_ratio(top) - origin
+  (at - origin) * ratio(span.d, span.n)
+}
+
+///|
+fn weight_ratio(value : Double) -> Ratio {
+  let (n, d) = weight_fraction(value)
+  if d == 1.0 {
+    rational(n)
+  } else {
+    ratio(BigInt::from_int64(n.to_int64()), BigInt::from_int64(d.to_int64()))
+  }
+}
+
+///|
+// Reconstruct a weighted strength from the original inputs, not its printed
+// Double. S(a,b) in a premise and S(a,b) across rules must have the same
+// value. Use an explicit stack; bound the extra work for long products.
+fn System::firing_correction(
+  self : System,
+  rule : Rule,
+  values : Array[Double],
+  firing : Double,
+  extended~ : Bool = false,
+) -> Ratio? {
+  let todo = [(rule.antecedent, false, false)]
+  let stack : Array[Ratio] = []
+  let one = rational(1.0)
+  while !todo.is_empty() {
+    let (node, done, inverse) = todo.pop().unwrap()
+    match node {
+      Is(name, label) => {
+        guard find_variable(self.inputs, name) is Some(i) else { return None }
+        guard find_set(self.inputs[i], label) is Some(set) else { return None }
+        // Use the same leaf value for area and peak comparisons. An
+        // interior ramp can round to 1 without reaching its plateau.
+        let x = values[i]
+        if set.shape is Gaussian(_, _) || set.shape is Sigmoid(_, _) {
+          stack.push(set.nonlinear_grade(x, inverse, extended~))
+        } else {
+          let h = if set.ramp(x) is Some(_) {
+            set.linear_grade(x, coordinate_ratio(x))
+          } else {
+            rational(set.membership(x))
+          }
+          stack.push(if inverse { one - h } else { h })
+        }
+      }
+      Not(child) => todo.push((child, false, !inverse))
+      And(left, right) | Or(left, right) =>
+        if done {
+          let b = stack.pop().unwrap()
+          let a = stack.pop().unwrap()
+          let both = if self.connective is Maximum {
+            inverse
+          } else {
+            (node is And(_, _)) != inverse
+          }
+          if self.connective is Product {
+            if a.d.bit_length() + b.d.bit_length() > 4096 {
+              return None
+            }
+            stack.push(if both { a * b } else { a + b - a * b })
+          } else {
+            let smaller = both
+            stack.push(if a.larger(b) == smaller { b } else { a })
+          }
+        } else {
+          todo.push((node, true, inverse))
+          todo.push((right, false, inverse))
+          todo.push((left, false, inverse))
+        }
+    }
+  }
+  let precise = stack[0] * weight_ratio(rule.weight)
+  let public_grade = rational(firing)
+  if precise.n == public_grade.n && precise.d == public_grade.d {
+    None
+  } else {
+    Some(precise)
+  }
+}
+
+///|
+fn MassModel::exact_x(self : MassModel, x : Double, knot : MassKnot) -> Ratio {
+  match knot.cut {
+    None => {
+      // A probability union can change its moving term at a shared
+      // cut. Neither adjacent ramp owns this vertex by itself. Recover
+      // the common fraction only when all matching cuts agree; a
+      // clipped domain border is not necessarily a real crossing.
+      let mut shared : Ratio? = None
+      let mut count = 0
+      if self.implication is MinimumImplication {
+        for term in self.terms {
+          if !term.omit && term.cut_at(x) is Some((zero, top, h)) {
+            let cap = match term.exact_firing {
+              Some(f) => f
+              None => rational(h)
+            }
+            let base = coordinate_ratio(zero)
+            let at = base + (coordinate_ratio(top) - base) * cap
+            if at.approx() != x {
+              continue
+            }
+            if shared is Some(prev) && (prev.n != at.n || prev.d != at.d) {
+              return coordinate_ratio(x)
+            }
+            shared = Some(at)
+            count += 1
+          }
+        }
+      }
+      if count > 1 && shared is Some(at) {
+        at
+      } else {
+        coordinate_ratio(x)
+      }
+    }
+    Some((zero, top, h)) => {
+      // Several caps on the same ramp can share one Double knot. The
+      // upper envelope follows the strongest, not the first corrected
+      // rule. Include exact binary activations with no residual, too.
+      // Lower interior cuts are recovered separately in clipped_mass.
+      let mut cap = rational(h)
+      let mut found = false
+      for term in self.terms {
+        if !term.omit && term.cut_at(x) == knot.cut {
+          let value = match term.exact_firing {
+            Some(f) => f
+            None => rational(term.firing)
+          }
+          if !found || value.larger(cap) {
+            cap = value
+            found = true
+          }
+        }
+      }
+      let base = coordinate_ratio(zero)
+      base + (coordinate_ratio(top) - base) * cap
+    }
+  }
+}
+
+///|
+// Below this value a Double complement loses significant bits.
+let min_normal : Double = 2.2250738585072014e-308
+
+///|
+// A shoulder, triangle or trapezoid uses the original coordinates on
+// either side of a rule. Nonlinear near-unit grades retain the complement.
+// The two rounded Double values for P and NOT P need not sum to
+// exactly one. Use the smaller side (including its significant digits)
+// as the common basis for both, in premises and in output peaks alike.
+fn FuzzySet::nonlinear_grade(
+  self : FuzzySet,
+  x : Double,
+  inverse : Bool,
+  extended~ : Bool = false,
+) -> Ratio {
+  let g = self.grade_pair(x, inverse).0
+  // Geometry can require the ratio of two subnormal complements. A
+  // squared half-exponential preserves their relative significands;
+  // peak ranking retains its separate logarithmic comparison.
+  if extended && self.shape is Sigmoid(k, c) {
+    let z = sigmoid_z(x, c, k)
+    if logistic(-z.abs()) < min_normal {
+      let half = rational(@math.exp(-0.5 * z.abs()))
+      let tiny = half * half
+      return if (z < 0.0) != inverse { tiny } else { rational(1.0) - tiny }
+    }
+  }
+  if g <= 0.5 {
+    rational(g)
+  } else {
+    let gap = self.grade_pair(x, !inverse).0
+    let one = rational(1.0)
+    if gap < min_normal {
+      one
+    } else {
+      one - rational(gap)
+    }
+  }
+}
+
+///|
+fn FuzzySet::peak_grade(self : FuzzySet, x : Double, at : Ratio) -> Ratio {
+  if self.shape is Sigmoid(_, _) || self.shape is Gaussian(_, _) {
+    self.nonlinear_grade(x, false)
+  } else {
+    self.linear_grade(x, at)
+  }
+}
+
+///|
+// Called only for non-unit probabilistic peaks. Normalize first so
+// even a product smaller than a Double retains its logarithm.
+fn Ratio::log_gap(self : Ratio) -> Ratio {
+  let gap = self.d - self.n
+  let shift = self.d.bit_length() - gap.bit_length()
+  let mantissa : Ratio = { n: gap << shift, d: self.d, }
+  rational(@math.ln(mantissa.approx())) -
+  rational(shift.to_double()) * rational(@math.ln(2.0))
+}
+
+///|
+fn MassModel::height(
+  self : MassModel,
+  x : Double,
+  at : Ratio,
+  incoming : Bool?,
+  hidden~ : Array[Double] = [],
+  relative~ : Array[Double] = [],
+) -> Ratio {
+  let mut value = rational(0.0)
+  for term in self.terms {
+    if term.omit ||
+      term.firing == 0.0 ||
+      (incoming is Some(side) && term.vertical(x, side)) {
+      continue
+    }
+    let implied = term.implied(x, self.implication, 1.0)
+    if implied == 0.0 {
+      continue
+    }
+    let nominal = match term.exact_firing {
+      Some(f) => f
+      None => rational(term.firing)
+    }
+    // Subtract the deficit from each factor before aggregation. Two
+    // decompositions of the same union then scale a common rule equally.
+    let cap = if incoming is None && @math.exp(term.firing_loss) >= min_normal {
+      nominal * (rational(1.0) - rational(@math.exp(term.firing_loss)))
+    } else {
+      nominal
+    }
+    // For area comparisons, an internal ramp knot can be just to the
+    // left or right of several coinciding cuts. Clamp the exact affine
+    // value, never the rounded plateau label of just one adjacent segment.
+    let h = if self.implication is MinimumImplication &&
+      (incoming is None || term.set.ramp(x) is None) &&
+      term.plateau is Some((lo, hi)) &&
+      x >= lo &&
+      x <= hi {
+      cap
+    } else {
+      // On the MOM path use the same complement as the sampled
+      // comparison, before multiplying the exact factors of the union.
+      let grade = if incoming is None {
+        term.set.peak_grade(x, at)
+      } else {
+        term.set.linear_grade(x, at)
+      }
+      if self.implication is ProductImplication {
+        grade * cap
+      } else if grade.larger(cap) {
+        cap
+      } else {
+        grade
+      }
+    }
+    // A sub-unit contribution may also carry an invisible loss, but
+    // only when implication did not clip away that factor. For equal
+    // nominal columns the remaining comparison is relative to 1-h.
+    if incoming is None && implied < 1.0 {
+      let loss = if self.implication is ProductImplication {
+        let shape_loss = if term.set.membership(x) == 1.0 {
+          term.set.log_complement(x)
+        } else {
+          -1.0 / 0.0
+        }
+        implied_loss(term.firing_loss, shape_loss, self.implication)
+      } else if implied == term.firing {
+        term.firing_loss
+      } else {
+        -1.0 / 0.0
+      }
+      if finite(loss) && @math.exp(loss) < min_normal {
+        relative.push(loss + @math.ln(implied) - @math.ln_1p(-implied))
+      }
+    }
+    if incoming is None && h.n == h.d && implied == 1.0 {
+      let loss = implied_loss(
+        term.firing_loss,
+        term.set.log_complement(x),
+        self.implication,
+      )
+      if finite(loss) {
+        hidden.push(loss)
+        continue
+      }
+    }
+    if self.aggregation is MaximumAggregation {
+      if h.larger(value) {
+        value = h
+      }
+    } else {
+      value = value + h - value * h
+    }
+  }
+  value
+}
+
+///|
+// A cap can lie strictly inside a ramp yet round onto its vertex.
+// Reconstruct such knots in local fractional coordinates. Otherwise
+// moving only one of two equal lobes to the origin can move the median
+// across an entire empty gap. Public samples stay on their original grid.
+fn MassModel::clipped_mass(
+  self : MassModel,
+  lo : Double,
+  hi : Double,
+  left : Ratio,
+  right : Ratio,
+) -> Ratio? {
+  guard self.implication is MinimumImplication else { return None }
+  let zero = rational(0.0)
+  let one = rational(1.0)
+  let cuts = [zero, one]
+  let sides = Array()
+  for term in self.terms {
+    if term.omit || term.firing == 0.0 {
+      continue
+    }
+    let cap = match term.exact_firing {
+      Some(f) => f
+      None => rational(term.firing)
+    }
+    let a = if term.vertical(lo, false) {
+      zero
+    } else {
+      term.set.linear_grade(lo, left)
+    }
+    let b = if term.vertical(hi, true) {
+      zero
+    } else {
+      term.set.linear_grade(hi, right)
+    }
+    let d = b - a
+    sides.push((a, d, cap))
+    if term.linear_side(lo, hi, ProductImplication) &&
+      ((a.larger(cap) && cap.larger(b)) || (b.larger(cap) && cap.larger(a))) {
+      cuts.push((cap - a) * ratio(d.d, d.n))
+    }
+  }
+  guard cuts.length() > 2 else { return None }
+  cuts.sort_by((a, b) => {
+    if a.larger(b) {
+      1
+    } else if b.larger(a) {
+      -1
+    } else {
+      0
+    }
+  })
+  let mut previous = zero
+  let mut before = zero
+  let mut sum = zero
+  for t in cuts {
+    let mut height = zero
+    for (a, d, cap) in sides {
+      let g = a + d * t
+      let h = if g.larger(cap) { cap } else { g }
+      if self.aggregation is MaximumAggregation {
+        if h.larger(height) {
+          height = h
+        }
+      } else {
+        height = height + h - height * h
+      }
+    }
+    sum = sum + (t - previous) * (height + before)
+    previous = t
+    before = height
+  }
+  Some((right - left) * sum)
+}
+
+///|
+fn MassModel::gap_balance(
+  self : MassModel,
+  axis : Array[Double],
+  knots : Array[MassKnot],
+  first : Int32,
+  last : Int32,
+  pivot : Int32,
+) -> Ratio? {
+  // A decimal endpoint can change the sign of a nearly zero balance
+  // even when every exposed height is exactly zero or one.
+  let mut needed = false
+  for i in first..<(last + 1) {
+    if knots[i].skip {
+      continue
+    }
+    if axis[i] != @math.round(axis[i]) ||
+      (
+        knots[i].cut is Some((z, t, _)) &&
+        (z != @math.round(z) || t != @math.round(t))
+      ) {
+      needed = true
+      break
+    }
+    for term in self.terms {
+      if term.exact_firing is Some(_) ||
+        (
+          self.implication is MinimumImplication &&
+          term.firing > 0.0 &&
+          term.firing < 1.0
+        ) ||
+        (
+          term.set.ramp(axis[i]) is Some(_) &&
+          !(self.implication is MinimumImplication &&
+          term.plateau is Some((a, b)) &&
+          axis[i] >= a &&
+          axis[i] <= b)
+        ) {
+        needed = true
+        break
+      }
+    }
+    if needed {
+      break
+    }
+  }
+  if !needed {
+    return None
+  }
+  let mut sum = rational(0.0)
+  let mut start = first
+  let mut left = self.exact_x(axis[first], knots[first])
+  for end in (first + 1)..<(last + 1) {
+    if end < last && knots[end].skip {
+      continue
+    }
+    let right = self.exact_x(axis[end], knots[end])
+    if knots[start].outgoing.value > 0.0 || knots[end].incoming.value > 0.0 {
+      let mass = match self.clipped_mass(axis[start], axis[end], left, right) {
+        Some(exact) => exact
+        None => {
+          let a = self.height(axis[start], left, Some(false))
+          let b = self.height(axis[end], right, Some(true))
+          (right - left) * (a + b)
+        }
+      }
+      sum = if end <= pivot { sum + mass } else { sum - mass }
+    }
+    start = end
+    left = right
+  }
+  Some(sum)
 }
 
 ///|
@@ -2501,6 +3890,7 @@ fn area_bisector(
   maximum : Double,
   extent : Double,
   mass_knots : Array[MassKnot],
+  model : MassModel?,
 ) -> Result[Double, SampleError] {
   // Scaling by 2^600 keeps the product of two lifted subnormals normal.
   // The upper thresholds still leave room for split products.
@@ -2513,10 +3903,14 @@ fn area_bisector(
     1.0
   }
   let sy = if maximum < 1.0e-100 { power } else { 1.0 }
-  let parts = Array()
+  let parts : Array[Double] = Array()
   // First subtract every trapezoid, then add twice each prefix. The
   // highest remaining component decides the sign; exact zero wins early.
+  let mut review_limit = 0.0
   for pass in 0..<2 {
+    if pass == 1 && !parts.is_empty() {
+      review_limit = parts[parts.length() - 1].abs() * 1.0e-12
+    }
     let factor = if pass == 0 { -sy } else { 2.0 * sy }
     let mut start = first
     for end in (first + 1)..<(last + 1) {
@@ -2532,22 +3926,22 @@ fn area_bisector(
         (axis[end] * sx, 0.0),
         -axis[start] * sx,
       )
-      let a = (if mass_knots.is_empty() {
-          grades[start]
-        } else {
-          mass_knots[start].outgoing
-        }) *
-        factor
-      let b = (if mass_knots.is_empty() {
-          grades[end]
-        } else {
-          mass_knots[end].incoming
-        }) *
-        factor
-      balance_product(parts, width, a)
-      balance_product(parts, width, b)
-      balance_product(parts, tail, a)
-      balance_product(parts, tail, b)
+      let left : MassHeight = if mass_knots.is_empty() {
+        { value: grades[start], rest: None, }
+      } else {
+        mass_knots[start].outgoing
+      }
+      let right : MassHeight = if mass_knots.is_empty() {
+        { value: grades[end], rest: None, }
+      } else {
+        mass_knots[end].incoming
+      }
+      let a = left.value * factor
+      let b = right.value * factor
+      left.accumulate(parts, width, factor)
+      right.accumulate(parts, width, factor)
+      left.accumulate(parts, tail, factor)
+      right.accumulate(parts, tail, factor)
       if !mass_knots.is_empty() {
         for boundary in 0..<2 {
           let k = if boundary == 0 { start } else { end }
@@ -2559,13 +3953,31 @@ fn area_bisector(
             balance_product(delta, -zero * sx, h)
             for part in delta {
               let shift = if k == start { -part } else { part }
-              balance_product(parts, shift, a)
-              balance_product(parts, shift, b)
+              left.accumulate(parts, shift, factor)
+              right.accumulate(parts, shift, factor)
             }
           }
         }
       }
       if pass == 1 {
+        // The limit selects an exact comparison, never a tie. A one-bit
+        // weight difference must still select the strictly heavier side.
+        if model is Some(m) &&
+          end < last &&
+          (a > 0.0 || b > 0.0) &&
+          mass_knots[end].outgoing.value == 0.0 &&
+          mass_knots[end + 1].incoming.value == 0.0 &&
+          (parts.is_empty() || parts[parts.length() - 1].abs() <= review_limit) &&
+          m.gap_balance(axis, mass_knots, first, last, end) is Some(exact) {
+          if exact.n == 0N {
+            return Ok(axis[end])
+          }
+          let residual = exact.approx() * sx * sy
+          if finite(residual) && residual != 0.0 {
+            parts.clear()
+            parts.push(residual)
+          }
+        }
         if parts.is_empty() {
           return Ok(axis[end])
         }
@@ -3171,28 +4583,171 @@ pub fn LinguisticVariable::partition_gaps(
 }
 
 ///|
+// Search the representable coordinates, not a fixed count of neighbours.
+// Crossing zero once leaves at most 63 magnitude bits. The inside anchor
+// remains valid throughout, even after severe cancellation near the origin.
+fn inward_edge(
+  outside : Double,
+  inside : Double,
+  valid : (Double) -> Bool,
+) -> Double {
+  let mut a = outside
+  let mut b = inside
+  for _ in 0..<64 {
+    let mid = if (a < 0.0 && b > 0.0) || (b < 0.0 && a > 0.0) {
+      0.0
+    } else {
+      let u = a.abs().reinterpret_as_int64()
+      let v = b.abs().reinterpret_as_int64()
+      let m = (u + (v - u) / 2L).reinterpret_as_double()
+      if a < 0.0 || b < 0.0 {
+        -m
+      } else {
+        m
+      }
+    }
+    if mid == a || mid == b {
+      break
+    }
+    if valid(mid) {
+      b = mid
+    } else {
+      a = mid
+    }
+  }
+  b
+}
+
+///|
+// All linear terms share one coordinate system. In particular two opposing
+// slopes cut at 1/3 can meet between Doubles. Never round each side inward
+// independently when placing knots on the controller's analytic curve.
+fn linear_contact(zero : Double, top : Double, h : Ratio) -> Double {
+  let base = coordinate_ratio(zero)
+  let point = (base + (coordinate_ratio(top) - base) * h).approx()
+  if zero != top && point == zero && h.n > 0N {
+    exterior_neighbor(zero, top > zero)
+  } else {
+    and_min(or_max(zero, top), or_max(and_min(zero, top), point))
+  }
+}
+
+///|
+// A normalized grade can be a recurring fraction even for a simple grid
+// point. Restore a short coordinate only if it maps to exactly that grade;
+// snapping by distance alone could also capture an adjacent input.
+fn inverse_tick(
+  zero : Double,
+  plateau : Double,
+  alpha : Double,
+  crossing : Double,
+) -> Double {
+  let mut d = 1.0
+  while d <= 1.0e15 && crossing.abs() * d <= 1.0e15 {
+    let candidate = @math.round(crossing * d) / d
+    if candidate == crossing {
+      break
+    }
+    if candidate > and_min(zero, plateau) &&
+      candidate < or_max(zero, plateau) &&
+      ramp_pair(candidate, zero, plateau, false).0 == alpha {
+      return candidate
+    }
+    d *= 10.0
+  }
+  crossing
+}
+
+///|
 // Interpolate from the nearer endpoint. In particular, alpha=1 must return
 // the declared plateau exactly, not two rounded values on opposite sides.
 fn alpha_crossing(zero : Double, plateau : Double, alpha : Double) -> Double {
   if alpha == 1.0 {
     return plateau
   }
-  let crossing = if alpha == 0.5 && finite(zero + plateau) {
-    (zero + plateau) * 0.5
-  } else if (zero < 0.0) != (plateau < 0.0) {
-    // Avoid losing the low bits of the span when crossing zero.
-    (1.0 - alpha) * zero + alpha * plateau
-  } else if alpha > 0.5 {
-    plateau + (1.0 - alpha) * (zero - plateau)
-  } else {
-    zero + alpha * (plateau - zero)
+  if zero == plateau {
+    return plateau
   }
-  // No positive cut can contain a zero-grade foot. Round inward only if
-  // interpolation collapsed onto that foot; vertical sides stay closed.
-  if crossing == zero && zero != plateau {
-    exterior_neighbor(zero, plateau > zero)
+  let crossing = if (zero < 0.0) != (plateau < 0.0) &&
+    ramp_pair(0.0, zero, plateau, false).0 == alpha {
+    0.0
   } else {
+    linear_contact(zero, plateau, weight_ratio(alpha))
+  }
+  let crossing = inverse_tick(zero, plateau, alpha, crossing)
+  // Select a representable closed boundary even when inversion rounds
+  // back onto the foot or one step below the requested grade.
+  let accepted = x => {
+    x == plateau || (x != zero && ramp_pair(x, zero, plateau, false).0 >= alpha)
+  }
+  if accepted(crossing) {
     crossing
+  } else {
+    inward_edge(crossing, plateau, accepted)
+  }
+}
+
+///|
+// ln(h) - ln(1-h) loses the distance to the midpoint when the two
+// logarithms nearly coincide. Use the same inverse for spans and cuts.
+fn sigmoid_logit(h : Double) -> Double {
+  if h >= 0.25 && h <= 0.75 {
+    let t = (h - 0.5) * 2.0
+    @math.ln_1p(t) - @math.ln_1p(-t)
+  } else {
+    @math.ln(h) - @math.ln_1p(-h)
+  }
+}
+
+///|
+// Correct small round-trip errors of exp/log in the inverse itself, not
+// at the caller's clipping edge. A near-saturated tail can round to the
+// same grade over a macroscopic interval. Keep its analytical crossing
+// rather than inferring a new plateau from those equal rounded samples.
+fn FuzzySet::inverse_edge(
+  self : FuzzySet,
+  x : Double,
+  lower : Bool,
+  alpha : Double,
+) -> Double {
+  if !finite(x) || alpha == 1.0 || (alpha == 0.5 && self.shape is Sigmoid(_, _)) {
+    return x
+  }
+  let center = match self.shape {
+    Gaussian(c, _) | Sigmoid(_, c) => c
+    _ => return x
+  }
+  let limit = 1.7976931348623157e308
+  let inside = if self.membership(center) >= alpha {
+    center
+  } else if lower {
+    limit
+  } else {
+    -limit
+  }
+  if self.membership(inside) < alpha {
+    return x
+  }
+  // Search one fixed monotone branch, not a fixed number of neighbours
+  // around the inverse. Translation and cancellation can make the latter
+  // window arbitrarily small. Nested acceptance predicates now give nested
+  // closed cuts independently of the caller's clipping endpoints.
+  let valid = v => self.membership(v) >= alpha
+  // Where the complement has lost more than ten bits of relative
+  // precision (or the grade is subnormal), equal rounded grades can span
+  // a significant part of a tail. Keep the analytical limit on the
+  // outside and only correct it inwards when it fails the forward test.
+  let outside = if 1.0 - alpha < 0.0009765625 || alpha < 2.2250738585072014e-308 {
+    x
+  } else if lower {
+    -limit
+  } else {
+    limit
+  }
+  if valid(outside) {
+    outside
+  } else {
+    inward_edge(outside, inside, valid)
   }
 }
 
@@ -3204,6 +4759,20 @@ pub fn FuzzySet::alpha_cut(
   alpha : Double,
   minimum : Double,
   maximum : Double,
+) -> Result[(Double, Double)?, FuzzyError] {
+  self.cut(alpha, minimum, maximum, false)
+}
+
+///|
+// A closed diagnostic boundary may move to a neighbouring representable
+// point whose forward grade still passes. Such points are not extra width
+// on the continuous plateau used by the maximum-based controller.
+fn FuzzySet::cut(
+  self : FuzzySet,
+  alpha : Double,
+  minimum : Double,
+  maximum : Double,
+  geometric : Bool,
 ) -> Result[(Double, Double)?, FuzzyError] {
   if !finite(alpha) || alpha <= 0.0 || alpha > 1.0 {
     return Err(InvalidShape)
@@ -3241,7 +4810,7 @@ pub fn FuzzySet::alpha_cut(
       if alpha == 1.0 {
         None
       } else {
-        let logit = @math.ln(alpha) - @math.ln_1p(-alpha)
+        let logit = sigmoid_logit(alpha)
         let offset = logit / slope
         let crossing = if finite(offset) {
           center + offset
@@ -3262,6 +4831,24 @@ pub fn FuzzySet::alpha_cut(
   match interval {
     None => Ok(None)
     Some((start, end)) => {
+      let (start, end) = if geometric {
+        (start, end)
+      } else {
+        match self.shape {
+          Gaussian(_, _) =>
+            (
+              self.inverse_edge(start, true, alpha),
+              self.inverse_edge(end, false, alpha),
+            )
+          Sigmoid(slope, _) =>
+            if slope > 0.0 {
+              (self.inverse_edge(start, true, alpha), end)
+            } else {
+              (start, self.inverse_edge(end, false, alpha))
+            }
+          _ => (start, end)
+        }
+      }
       // Compare a clipped peak in grade space before relying on an inverse
       // rounded through a different expression. Full-height cuts retain their
       // exact geometric definition even when a tail rounds to one.
@@ -3278,9 +4865,6 @@ pub fn FuzzySet::alpha_cut(
         let attainable = self.membership(edge)
         if attainable < alpha {
           return Ok(None)
-        }
-        if start >= maximum || end <= minimum {
-          return Ok(Some((edge, edge)))
         }
       }
       let clipped_start = if start < minimum { minimum } else { start }
@@ -3367,7 +4951,7 @@ pub fn LinguisticVariable::normalize(
   if !finite(value) || value < self.minimum || value > self.maximum {
     return Err(ValueOutsideDomain(self.name))
   }
-  Ok((value - self.minimum) / (self.maximum - self.minimum))
+  Ok(ramp_pair(value, self.minimum, self.maximum, false).0)
 }
 
 ///|
@@ -3385,7 +4969,8 @@ pub fn LinguisticVariable::denormalize(
   if normalized == 1.0 {
     return Ok(self.maximum)
   }
-  Ok(self.minimum + normalized * (self.maximum - self.minimum))
+  let x = unit_position(self.minimum, self.maximum, normalized)
+  Ok(inverse_tick(self.minimum, self.maximum, normalized, x))
 }
 
 ///|
