@@ -189,7 +189,8 @@ fn sigmoid_z(x : Double, center : Double, slope : Double) -> Double {
 ///|
 fn logistic(z : Double) -> Double {
   if z >= 0.0 {
-    1.0 / (1.0 + @math.exp(-z))
+    let e = @math.exp(-z)
+    1.0 - e / (1.0 + e)
   } else {
     let e = @math.exp(z)
     e / (1.0 + e)
@@ -412,6 +413,7 @@ fn evaluate_antecedent(
   variables : Array[LinguisticVariable],
   values : Array[Double],
   connective : Connective,
+  log_loss~ : Bool = false,
 ) -> Result[Double, FuzzyError] {
   // Post-order evaluation avoids exhausting the host call stack on long
   // chains. Negations still travel to the leaves through De Morgan duality.
@@ -430,7 +432,13 @@ fn evaluate_antecedent(
           Some(set) => set
         }
         results.push(
-          if inverted {
+          if log_loss {
+            if inverted {
+              set.log_membership(values[i])
+            } else {
+              set.log_complement(values[i])
+            }
+          } else if inverted {
             set.complement(values[i])
           } else {
             set.membership(values[i])
@@ -443,7 +451,14 @@ fn evaluate_antecedent(
           let b = results.pop().unwrap()
           let a = results.pop().unwrap()
           results.push(
-            if inverted && connective is Maximum {
+            if log_loss {
+              let is_and = (current is And(_, _)) != inverted
+              match connective {
+                Minimum => if is_and { or_max(a, b) } else { and_min(a, b) }
+                Maximum => if inverted { or_max(a, b) } else { and_min(a, b) }
+                Product => if is_and { product_loss(a, b) } else { a + b }
+              }
+            } else if inverted && connective is Maximum {
               and_min(a, b)
             } else {
               combine_grade(
@@ -564,6 +579,7 @@ pub fn System::infer_mamdani_trace(
 priv struct OutputTerm {
   set : FuzzySet
   firing : Double
+  firing_loss : Double
   plateau : (Double, Double)?
   top : (Double, Double)?
   omit : Bool
@@ -588,6 +604,26 @@ fn OutputTerm::implied(
         _ => clipped_height(self.firing, grade, unit)
       }
     ProductImplication => self.firing * grade
+  }
+}
+
+///|
+// No tolerance-based simplification: only remove a grid knot from the
+// mass calculation if its two neighbors lie on the same uncut linear side.
+fn OutputTerm::linear_side(
+  self : OutputTerm,
+  lo : Double,
+  hi : Double,
+  implication : Implication,
+) -> Bool {
+  if implication is MinimumImplication && self.firing < 1.0 {
+    return false
+  }
+  match self.set.shape {
+    Triangle(a, b, c) => (lo >= a && hi <= b) || (lo >= b && hi <= c)
+    Trapezoid(a, b, c, d) => (lo >= a && hi <= b) || (lo >= c && hi <= d)
+    LeftShoulder(a, b) | RightShoulder(a, b) => lo >= a && hi <= b
+    _ => false
   }
 }
 
@@ -672,9 +708,31 @@ fn System::mamdani_evaluate(
           } else {
             actual
           }
-          let plateau = maximum_interval(
-            set, output, level, implication, defuzzification,
-          )
+          // Preserve a rounded unit activation's relative shortfall only
+          // for peak comparisons. Public activation and trace grades stay Double.
+          let mut firing_loss = -1.0 / 0.0
+          if defuzzification is MeanOfMaximum &&
+            firing > 0.0 &&
+            activations[rule_index].antecedent_grade == 1.0 {
+            match
+              evaluate_antecedent(
+                self.rules[rule_index].antecedent,
+                self.inputs,
+                values,
+                self.connective,
+                log_loss=true,
+              ) {
+              Err(e) => return Err(e)
+              Ok(loss) => firing_loss = loss
+            }
+          }
+          let plateau = if level == 1.0 &&
+            !firing_loss.is_inf() &&
+            implication is MinimumImplication {
+            near_unit_cut(set, output, firing_loss)
+          } else {
+            maximum_interval(set, output, level, implication, defuzzification)
+          }
           // An isolated vertical contact has no interior mass for area methods.
           let contact = match set.shape {
             Triangle(a, _, d) | Trapezoid(a, _, _, d) =>
@@ -691,7 +749,7 @@ fn System::mamdani_evaluate(
             )
             if defuzzification is MeanOfMaximum {
               let peak = consequent_peak(
-                set, output, firing, implication, plateau, unit,
+                set, output, firing, firing_loss, implication, plateau, unit,
               )
               if peak.height > 0.0 {
                 top = Some((peak.lo, peak.hi))
@@ -705,6 +763,7 @@ fn System::mamdani_evaluate(
           terms.push({
             set,
             firing,
+            firing_loss,
             plateau,
             top,
             omit: contact && !(defuzzification is MeanOfMaximum),
@@ -742,15 +801,25 @@ fn System::mamdani_evaluate(
     // order: one rounding bit can otherwise pick a different winning peak.
     let column = Array()
     let losses = Array()
+    let owners = Array()
     for point in 0..<axis.length() {
       let x = axis[point]
       let mut grade = 0.0
+      let mut single_loss = -1.0 / 0.0
       let mut lo = output.minimum
       let mut hi = output.maximum
       column.clear()
       losses.clear()
-      for term in terms {
+      let mut owner = -1
+      for index, term in terms {
         let implied = term.implied(x, implication, unit)
+        if defuzzification is Bisector && implied > 0.0 {
+          if aggregation is ProbabilisticAggregation && owner != -1 {
+            owner = -2
+          } else if implied > grade {
+            owner = index
+          }
+        }
         if retain_trace {
           term.grades.push(implied * unit)
         }
@@ -769,9 +838,24 @@ fn System::mamdani_evaluate(
                   lo = output.maximum
                   hi = output.minimum
                 }
+                if implied == term.firing {
+                  let shape_loss = if implication is ProductImplication ||
+                    implied == 1.0 {
+                    term.set.log_complement(x)
+                  } else {
+                    -1.0 / 0.0
+                  }
+                  single_loss = implied_loss(
+                    term.firing_loss,
+                    shape_loss,
+                    implication,
+                  )
+                } else {
+                  single_loss = -1.0 / 0.0
+                }
                 losses.push(
                   if implied == 1.0 {
-                    term.set.log_complement(x)
+                    single_loss
                   } else {
                     @math.ln_1p(-implied)
                   },
@@ -796,14 +880,37 @@ fn System::mamdani_evaluate(
             for loss in losses {
               log_loss = log_loss + loss
             }
+          } else if losses.length() == 1 {
+            log_loss = single_loss
+          } else {
+            log_loss = -1.0 / 0.0
           }
           samples.push(UnionSample::{ log_loss, lo, hi, })
         }
       }
       aggregate_grades[point] = grade
+      if defuzzification is Bisector {
+        owners.push(owner)
+      }
+    }
+    let redundant = Array()
+    if defuzzification is Bisector {
+      for i in 0..<axis.length() {
+        let t = owners[i]
+        redundant.push(
+          t >= 0 &&
+          i > 0 &&
+          i + 1 < axis.length() &&
+          (owners[i - 1] == t || owners[i - 1] == -1) &&
+          (owners[i + 1] == t || owners[i + 1] == -1) &&
+          terms[t].linear_side(axis[i - 1], axis[i + 1], implication),
+        )
+      }
     }
     let crisp_value = match
-      controller_value(axis, aggregate_grades, defuzzification, peaks, samples) {
+      controller_value(
+        axis, aggregate_grades, defuzzification, peaks, samples, redundant,
+      ) {
       Err(ZeroArea) => return Err(NoMembershipArea)
       Err(GradeOutOfRange) => return Err(ValueOutsideUnitInterval)
       Err(_) => return Err(InvalidResolution)
@@ -882,6 +989,50 @@ fn add_shape_knots(
 }
 
 ///|
+// A minimum cap strictly below one may round to one. Compute the narrow
+// plateau from its log deficit rather than treating it as an exact unit cut.
+fn near_unit_cut(
+  set : FuzzySet,
+  output : LinguisticVariable,
+  loss : Double,
+) -> (Double, Double)? {
+  let min = output.minimum
+  let max = output.maximum
+  let delta = @math.exp(loss)
+  let (lo, hi) = match set.shape {
+    Sigmoid(slope, center) => {
+      let logit = @math.ln_1p(-delta) - loss
+      let offset = logit / slope
+      let crossing = if finite(offset) {
+        center + offset
+      } else {
+        (center * 0.5 + logit * 0.5 / slope) * 2.0
+      }
+      if slope > 0.0 {
+        (crossing, max)
+      } else {
+        (min, crossing)
+      }
+    }
+    Gaussian(center, spread) => {
+      // sqrt(2*delta) is accurate to a rounding step in this range.
+      let radius = spread * (@math.exp(0.5 * loss) * 1.4142135623730951)
+      (center - radius, center + radius)
+    }
+    Triangle(a, b, c) => (b - (b - a) * delta, b + (c - b) * delta)
+    Trapezoid(a, b, c, d) => (b - (b - a) * delta, c + (d - c) * delta)
+    LeftShoulder(a, b) => (min, a + (b - a) * delta)
+    RightShoulder(a, b) => (b - (b - a) * delta, max)
+    Singleton(x) => (x, x)
+  }
+  if lo > max || hi < min {
+    None
+  } else {
+    Some((or_max(lo, min), and_min(hi, max)))
+  }
+}
+
+///|
 // The closed cut describes where a rule reaches its firing strength.
 // Product implication scales the natural top instead of clipping it.
 fn maximum_interval(
@@ -914,13 +1065,54 @@ priv struct PeakRegion {
 }
 
 ///|
-// Only used when a grade rounds to one. In log space a product of tiny
-// complements is a sum, and sigmoid tails survive exp(-z) underflow.
+// A log complement of -infinity means exact saturation. Work on both
+// sides of the sigmoid without forming exp(large) or subtracting from one.
+fn log_logistic(z : Double) -> Double {
+  if z >= 0.0 {
+    -@math.ln_1p(@math.exp(-z))
+  } else {
+    z - @math.ln_1p(@math.exp(z))
+  }
+}
+
+///|
+fn FuzzySet::log_membership(self : FuzzySet, x : Double) -> Double {
+  match self.shape {
+    Sigmoid(slope, center) => log_logistic(sigmoid_z(x, center, slope))
+    Gaussian(center, spread) => {
+      let z = gaussian_z(x, center, spread)
+      -0.5 * z * z
+    }
+    _ => @math.ln(self.membership(x))
+  }
+}
+
+///|
+// If a and b are log deficits, log(1-AB) = log(exp(a)+(1-exp(a))*exp(b)).
+fn product_loss(a : Double, b : Double) -> Double {
+  let hi = or_max(a, b)
+  let lo = and_min(a, b)
+  if lo.is_inf() {
+    hi
+  } else {
+    hi + @math.ln_1p(-@math.expm1(hi) * @math.exp(lo - hi))
+  }
+}
+
+///|
+fn implied_loss(a : Double, b : Double, implication : Implication) -> Double {
+  match implication {
+    MinimumImplication => or_max(a, b)
+    ProductImplication => product_loss(a, b)
+  }
+}
+
+///|
 fn FuzzySet::log_complement(self : FuzzySet, x : Double) -> Double {
   match self.shape {
     Sigmoid(slope, center) => {
       let z = sigmoid_z(x, center, slope)
-      -z - @math.ln_1p(@math.exp(-z))
+      log_logistic(-z)
     }
     _ => @math.ln(self.complement(x))
   }
@@ -942,6 +1134,7 @@ fn consequent_peak(
   set : FuzzySet,
   output : LinguisticVariable,
   firing : Double,
+  firing_loss : Double,
   implication : Implication,
   cut : (Double, Double)?,
   unit : Double,
@@ -949,7 +1142,7 @@ fn consequent_peak(
   // An attained height has zero deficit, i.e. log(0) = -infinity.
   let exact = -1.0 / 0.0
   if cut is Some((lo, hi)) {
-    return { height: firing, log_loss: exact, lo, hi, }
+    return { height: firing, log_loss: @math.ln(firing) + firing_loss, lo, hi, }
   }
   let x = match set.shape {
     Sigmoid(slope, _) =>
@@ -975,7 +1168,10 @@ fn consequent_peak(
   // A rounded 1 is not an attained 1 (e.g. a sigmoid tail). Compare
   // representable deficits before treating two such maxima as equal.
   let log_loss = if grade == 1.0 {
-    @math.ln(firing) + set.log_complement(x)
+    @math.ln(firing) +
+    implied_loss(firing_loss, set.log_complement(x), implication)
+  } else if implication is ProductImplication {
+    @math.ln(height) + firing_loss
   } else {
     exact
   }
@@ -1037,9 +1233,10 @@ fn controller_value(
   strategy : Defuzzification,
   peaks : Array[PeakRegion],
   samples : Array[UnionSample],
+  redundant : Array[Bool],
 ) -> Result[Double, SampleError] {
   if !(strategy is MeanOfMaximum) {
-    return defuzzify(axis, grades, strategy)
+    return sampled_value(axis, grades, strategy, redundant)
   }
   let regions = Array()
   let mut peak = 0.0
@@ -1655,6 +1852,16 @@ pub fn defuzzify(
   grades : Array[Double],
   strategy : Defuzzification,
 ) -> Result[Double, SampleError] {
+  sampled_value(axis, grades, strategy, [])
+}
+
+///|
+fn sampled_value(
+  axis : Array[Double],
+  grades : Array[Double],
+  strategy : Defuzzification,
+  redundant : Array[Bool],
+) -> Result[Double, SampleError] {
   match validate_samples(axis, grades) {
     Err(error) => return Err(error)
     Ok(_) => ()
@@ -1701,7 +1908,9 @@ pub fn defuzzify(
       }
       Ok((sum.0 + sum.1) / count.to_double() * extent)
     }
-    SampledCentroid | Bisector => {
+    Bisector =>
+      area_bisector(axis, grades, first, last, maximum, extent, redundant)
+    SampledCentroid => {
       // A positive common height factor does not change either abscissa.
       let grades = if maximum < 1.0e-100 {
         grades.map(g => g / maximum)
@@ -1728,39 +1937,132 @@ pub fn defuzzify(
       if total_area == 0.0 {
         return Err(ZeroArea)
       }
-      match strategy {
-        SampledCentroid => Ok((moment.0 + moment.1) / total_area * scale)
-        Bisector => {
-          let target = total_area / 2.0
-          let mut accumulated = (0.0, 0.0)
-          let mut k = first + 1
-          while k <= last {
-            let width = (axis[k] - axis[k - 1]) / scale
-            let area = width * (grades[k - 1] + grades[k]) / 2.0
-            let next = compensated_add(accumulated, area)
-            if area > 0.0 && next.0 + next.1 >= target {
-              if target > 0.0 && next.0 + next.1 == target {
-                return Ok(axis[k])
-              }
-              let fraction = if target == 0.0 {
-                0.5
-              } else {
+      Ok((moment.0 + moment.1) / total_area * scale)
+    }
+  }
+}
+
+///|
+// Keep the signed mass balance as a short floating-point expansion. Rounding
+// a half-total alone can move a crossing to the other end of an empty gap.
+fn balance_add(parts : Array[Double], value : Double) -> Unit {
+  if value == 0.0 {
+    return
+  }
+  let mut carry = value
+  let mut used = 0
+  for i in 0..<parts.length() {
+    let (sum, residue) = compensated_add((carry, 0.0), parts[i])
+    if residue != 0.0 {
+      parts[used] = residue
+      used = used + 1
+    }
+    carry = sum
+  }
+  while parts.length() > used {
+    ignore(parts.pop())
+  }
+  if carry != 0.0 {
+    parts.push(carry)
+  }
+}
+
+///|
+// Split the factors into high and low pieces so the rounding error of
+// width * grade participates in the comparison too (Dekker's product).
+fn balance_product(parts : Array[Double], x : Double, y : Double) -> Unit {
+  if x == 0.0 || y == 0.0 {
+    return
+  }
+  let p = x * y
+  let sx = x * 134217729.0
+  let sy = y * 134217729.0
+  let a = sx - (sx - x)
+  let b = sy - (sy - y)
+  let low = (x - a) * (y - b) - (p - a * b - (x - a) * b - a * (y - b))
+  balance_add(parts, low)
+  balance_add(parts, p)
+}
+
+///|
+fn area_bisector(
+  axis : Array[Double],
+  grades : Array[Double],
+  first : Int32,
+  last : Int32,
+  maximum : Double,
+  extent : Double,
+  redundant : Array[Bool],
+) -> Result[Double, SampleError] {
+  // Scaling by 2^600 keeps the product of two lifted subnormals normal.
+  // The upper thresholds still leave room for split products.
+  let power = 4.149515568880993e180
+  let sx = if extent > 1.0e100 {
+    1.0 / power
+  } else if extent < 1.0e-100 {
+    power
+  } else {
+    1.0
+  }
+  let sy = if maximum < 1.0e-100 { power } else { 1.0 }
+  let parts = Array()
+  // First subtract every trapezoid, then add twice each prefix. The
+  // highest remaining component decides the sign; exact zero wins early.
+  for pass in 0..<2 {
+    let factor = if pass == 0 { -sy } else { 2.0 * sy }
+    let mut start = first
+    for end in (first + 1)..<(last + 1) {
+      if end < last && !redundant.is_empty() && redundant[end] {
+        continue
+      }
+      let previous = if parts.is_empty() {
+        0.0
+      } else {
+        parts[parts.length() - 1]
+      }
+      let (width, tail) = compensated_add(
+        (axis[end] * sx, 0.0),
+        -axis[start] * sx,
+      )
+      let a = grades[start] * factor
+      let b = grades[end] * factor
+      balance_product(parts, width, a)
+      balance_product(parts, width, b)
+      balance_product(parts, tail, a)
+      balance_product(parts, tail, b)
+      if pass == 1 {
+        if parts.is_empty() {
+          return Ok(axis[end])
+        }
+        if parts[parts.length() - 1] > 0.0 {
+          // Locate the original sample segment even on a redundant ramp.
+          // Only the comparison uses its endpoints; interpolation retains
+          // the documented within-segment area-fraction approximation.
+          let mut before = 0.0
+          for k in (start + 1)..<(end + 1) {
+            let after = (axis[k] - axis[start]) * sx * (a + grades[k] * factor)
+            if after >= -previous || k == end {
+              let fraction = if after > before {
                 or_max(
                   0.0,
-                  and_min(1.0, (target - accumulated.0 - accumulated.1) / area),
+                  and_min(1.0, (-previous - before) / (after - before)),
                 )
+              } else {
+                0.5
               }
               return Ok(axis[k - 1] + fraction * (axis[k] - axis[k - 1]))
             }
-            accumulated = next
-            k = k + 1
+            before = after
           }
-          Ok(axis[last])
         }
-        MeanOfMaximum => Err(ZeroArea)
       }
+      start = end
+    }
+    if parts.is_empty() {
+      return Err(ZeroArea)
     }
   }
+  Ok(axis[last])
 }
 
 ///|
