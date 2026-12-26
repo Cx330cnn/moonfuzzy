@@ -407,20 +407,63 @@ fn find_set(variable : LinguisticVariable, name : String) -> FuzzySet? {
 }
 
 ///|
+// Carry the low part across operator boundaries and the rule weight.
+// Without it, inserting S(u,0) rounds an intermediate product before
+// the next multiplication and can destroy an exact tie between peaks.
+fn combine_precise(
+  a : (Double, Double),
+  b : (Double, Double),
+  is_and : Bool,
+) -> (Double, Double) {
+  let terms = Array()
+  let sign = if is_and { 1.0 } else { -1.0 }
+  if !is_and {
+    balance_add(terms, a.0)
+    balance_add(terms, a.1)
+    balance_add(terms, b.0)
+    balance_add(terms, b.1)
+  }
+  balance_product(terms, sign * a.0, b.0)
+  balance_product(terms, sign * a.1, b.0)
+  balance_product(terms, sign * a.0, b.1)
+  balance_product(terms, sign * a.1, b.1)
+  let mut pair = (0.0, 0.0)
+  for term in terms {
+    pair = compensated_add(pair, term)
+  }
+  // Saturated factors have their own log shortfall for peak comparison.
+  if pair.0 == 1.0 {
+    (1.0, 0.0)
+  } else {
+    pair
+  }
+}
+
+///|
+priv struct Evaluation {
+  raw : Double
+  weighted : Double
+  loss : Double
+}
+
+///|
 /// Evaluate one proposition tree against an ordered input vector.
 fn evaluate_antecedent(
   node : Antecedent,
   variables : Array[LinguisticVariable],
   values : Array[Double],
   connective : Connective,
+  weight~ : Double = 1.0,
   log_loss~ : Bool = false,
-) -> Result[Double, FuzzyError] {
-  // Post-order evaluation avoids exhausting the host call stack on long
-  // chains. Negations still travel to the leaves through De Morgan duality.
-  let todo = [(node, false, false)]
-  let results : Array[Double] = []
+) -> Result[Evaluation, FuzzyError] {
+  // Negations travel to the leaves. Each outermost run of the same
+  // operator reduces a contiguous suffix once, independent of parentheses.
+  // The explicit stack also handles long chains without host recursion.
+  let todo : Array[(Antecedent, Bool, Bool?, Int32)] = [(node, false, None, -1)]
+  let results : Array[(Double, Double, Double)] = []
+  let exact = -1.0 / 0.0
   while !todo.is_empty() {
-    let (current, inverted, reduce) = todo.pop().unwrap()
+    let (current, inverted, parent, start) = todo.pop().unwrap()
     match current {
       Is(name, label) => {
         let i = match find_variable(variables, name) {
@@ -431,52 +474,116 @@ fn evaluate_antecedent(
           None => return Err(MissingSet(name, label))
           Some(set) => set
         }
-        results.push(
-          if log_loss {
-            if inverted {
-              set.log_membership(values[i])
-            } else {
-              set.log_complement(values[i])
-            }
-          } else if inverted {
-            set.complement(values[i])
-          } else {
-            set.membership(values[i])
-          },
-        )
-      }
-      Not(child) => todo.push((child, !inverted, false))
-      And(left, right) | Or(left, right) =>
-        if reduce {
-          let b = results.pop().unwrap()
-          let a = results.pop().unwrap()
-          results.push(
-            if log_loss {
-              let is_and = (current is And(_, _)) != inverted
-              match connective {
-                Minimum => if is_and { or_max(a, b) } else { and_min(a, b) }
-                Maximum => if inverted { or_max(a, b) } else { and_min(a, b) }
-                Product => if is_and { product_loss(a, b) } else { a + b }
-              }
-            } else if inverted && connective is Maximum {
-              and_min(a, b)
-            } else {
-              combine_grade(
-                a,
-                b,
-                connective,
-                (current is And(_, _)) != inverted,
-              )
-            },
-          )
+        let g = if inverted {
+          set.complement(values[i])
         } else {
-          todo.push((current, inverted, true))
-          todo.push((right, inverted, false))
-          todo.push((left, inverted, false))
+          set.membership(values[i])
         }
+        let loss = if !log_loss || g != 1.0 {
+          exact
+        } else if inverted {
+          set.log_membership(values[i])
+        } else {
+          set.log_complement(values[i])
+        }
+        results.push((g, loss, 0.0))
+      }
+      Not(child) => todo.push((child, !inverted, parent, -1))
+      And(left, right) | Or(left, right) => {
+        let is_and = if connective is Maximum {
+          inverted
+        } else {
+          (current is And(_, _)) != inverted
+        }
+        if start < 0 {
+          if parent != Some(is_and) {
+            todo.push((current, inverted, parent, results.length()))
+          }
+          todo.push((right, inverted, Some(is_and), -1))
+          todo.push((left, inverted, Some(is_and), -1))
+        } else {
+          // Fix the order of non-idempotent operations. A one-bit change
+          // in the height can otherwise select the opposite peak in MOM.
+          if connective is Product && results.length() - start > 2 {
+            let group = Array()
+            while results.length() > start {
+              group.push(results.pop().unwrap())
+            }
+            group.sort()
+            for item in group {
+              results.push(item)
+            }
+          }
+          let mut acc = results.pop().unwrap()
+          while results.length() > start {
+            let other = results.pop().unwrap()
+            if connective is Product {
+              let (g, residue) = combine_precise(
+                (acc.0, acc.2),
+                (other.0, other.2),
+                is_and,
+              )
+              let loss = if !log_loss {
+                exact
+              } else if is_and {
+                product_loss(acc.1, other.1)
+              } else {
+                union_loss((acc.0, acc.1), (other.0, other.1), g)
+              }
+              acc = (g, loss, residue)
+            } else if acc.0 == other.0 {
+              acc = (
+                acc.0,
+                if is_and {
+                  or_max(acc.1, other.1)
+                } else {
+                  and_min(acc.1, other.1)
+                },
+                0.0,
+              )
+            } else if combine_grade(acc.0, other.0, Minimum, is_and) == other.0 {
+              acc = other
+            }
+          }
+          results.push(acc)
+        }
+      }
     }
   }
-  Ok(results[0])
+  let (raw, loss, tail) = results[0]
+  let weighted = if tail == 0.0 || weight == 1.0 {
+    raw * weight
+  } else {
+    combine_precise((raw, tail), (weight, 0.0), true).0
+  }
+  Ok({ raw, weighted, loss, })
+}
+
+///|
+// Store the log of the relative shortfall from the reported grade, so a
+// saturated factor retains its ordering even after multiplication by 0.5.
+fn union_loss(a : (Double, Double), b : (Double, Double), g : Double) -> Double {
+  let exact = -1.0 / 0.0
+  if g == 1.0 {
+    let x = if a.0 == 1.0 { a.1 } else { @math.ln_1p(-a.0) }
+    let y = if b.0 == 1.0 { b.1 } else { @math.ln_1p(-b.0) }
+    return x + y
+  }
+  if g == 0.0 || (a.1.is_inf() && b.1.is_inf()) {
+    return exact
+  }
+  // S(a,b)-S(a-da,b-db) = da(1-b)+db(1-a)+da*db.
+  let da = @math.ln(a.0) + a.1
+  let db = @math.ln(b.0) + b.1
+  let terms = [da + @math.ln_1p(-b.0), db + @math.ln_1p(-a.0), da + db]
+  terms.sort()
+  let mut loss = exact
+  for term in terms {
+    if !term.is_inf() {
+      loss = term + @math.ln_1p(@math.exp(loss - term))
+    }
+  }
+  loss - @math.ln(g)
 }
 
 ///|
@@ -635,33 +742,9 @@ fn OutputTerm::linear_side(
 // comparisons: translating a shape can round its two cuts differently.
 priv struct MassKnot {
   skip : Bool
-  jump : Bool
+  incoming : Double
+  outgoing : Double
   cut : (Double, Double, Double)?
-}
-
-///|
-// Equal samples on overlapping ramps must not give the first rule control
-// of the integration path. Prefer the less clipped, wider side, then a
-// stable key. Identical terms have interchangeable geometry.
-fn OutputTerm::prefer(self : OutputTerm, other : OutputTerm) -> Bool {
-  if self.firing != other.firing {
-    return self.firing > other.firing
-  }
-  let a = polygon_width(self.set.shape)
-  let b = polygon_width(other.set.shape)
-  if a != b {
-    a > b
-  } else {
-    self.set.name < other.set.name
-  }
-}
-
-///|
-fn polygon_width(shape : MembershipShape) -> Double {
-  match shape {
-    Triangle(a, _, d) | Trapezoid(a, _, _, d) => d - a
-    _ => 0.0
-  }
 }
 
 ///|
@@ -702,6 +785,127 @@ fn OutputTerm::cut_at(
       x < d => Some((d, c, h))
     _ => None
   }
+}
+
+///|
+// A shared vertex can end one exposed slope and start a different one.
+// Track every term matching the envelope over the last three positions;
+// a single winner at the vertex would make the area depend on rule labels.
+// This uses O(rules) scratch space even without a diagnostic trace.
+priv struct MassSweep {
+  ranks : Array[Double]
+  runs : Array[Int32]
+  knots : Array[MassKnot]
+}
+
+///|
+// An interval ends at the left limit and starts at the right limit.
+// Omit only polygons absent on that side; other rules may leave a nonzero
+// floor. Compute limits even when the union is not a single linear term.
+fn MassSweep::side_limit(
+  self : MassSweep,
+  terms : Array[OutputTerm],
+  x : Double,
+  incoming : Bool,
+  implication : Implication,
+  aggregation : Aggregation,
+  unit : Double,
+) -> (Double, Double) {
+  let mut rank = 0.0
+  let mut grade = 0.0
+  let column = Array()
+  for j, term in terms {
+    if term.vertical(x, incoming) {
+      continue
+    }
+    rank = or_max(rank, self.ranks[j])
+    let g = term.implied(x, implication, unit)
+    if aggregation is MaximumAggregation {
+      grade = or_max(grade, g)
+    } else if g > 0.0 {
+      column.push(g)
+    }
+  }
+  if column.length() > 2 {
+    column.sort()
+  }
+  for g in column {
+    grade = or_probabilistic(grade, g)
+  }
+  (grade, if column.length() > 1 { -1.0 } else { rank })
+}
+
+///|
+fn MassSweep::advance(
+  self : MassSweep,
+  terms : Array[OutputTerm],
+  axis : Array[Double],
+  grades : Array[Double],
+  point : Int32,
+  best : Double,
+  implication : Implication,
+  tiny : Bool,
+  aggregation : Aggregation,
+  unit : Double,
+) -> Unit {
+  let mut skip = false
+  let mut cut = None
+  let mut ambiguous = false
+  let x = axis[point]
+  let mut rising = false
+  let mut falling = false
+  for j, term in terms {
+    if self.ranks[j] > 0.0 {
+      rising = rising || term.vertical(x, true)
+      falling = falling || term.vertical(x, false)
+    }
+  }
+  let (incoming, before) = if rising {
+    self.side_limit(terms, x, true, implication, aggregation, unit)
+  } else {
+    (grades[point], best)
+  }
+  let (outgoing, after) = if falling {
+    self.side_limit(terms, x, false, implication, aggregation, unit)
+  } else {
+    (grades[point], best)
+  }
+  // A ramp ending under a vertical wall still reaches its left limit.
+  // Close that run before beginning the independent outgoing one. This
+  // prevents the artificial exterior neighbor from splitting the ramp.
+  for j, term in terms {
+    let enters = self.ranks[j] == before && !(rising && term.vertical(x, true))
+    let exits = self.ranks[j] == after && !(falling && term.vertical(x, false))
+    let count = if enters { self.runs[j] + 1 } else { 0 }
+    self.runs[j] = if !exits { 0 } else if enters { count } else { 1 }
+    if count >= 3 && grades[point - 1] > 0.0 {
+      if term.linear_side(axis[point - 2], axis[point], implication) {
+        skip = true
+      } else if !tiny && term.cut_at(axis[point - 1]) is Some(boundary) {
+        // Never break a tie between incompatible cuts by iteration order.
+        if cut is Some(previous) && previous != boundary {
+          ambiguous = true
+        }
+        cut = Some(boundary)
+      }
+    }
+  }
+  if point > 0 {
+    let prev = self.knots[point - 1]
+    let continuous = prev.incoming == grades[point - 1] &&
+      prev.outgoing == grades[point - 1]
+    self.knots[point - 1] = {
+      skip: skip && continuous,
+      incoming: prev.incoming,
+      outgoing: prev.outgoing,
+      cut: if skip || ambiguous || !continuous {
+        None
+      } else {
+        cut
+      },
+    }
+  }
+  self.knots.push({ skip: false, incoming, outgoing, cut: None, })
 }
 
 ///|
@@ -785,12 +989,15 @@ fn System::mamdani_evaluate(
           } else {
             actual
           }
-          // Preserve a rounded unit activation's relative shortfall only
+          // Preserve rounded unit factors and their relative shortfall only
           // for peak comparisons. Public activation and trace grades stay Double.
           let mut firing_loss = -1.0 / 0.0
           if defuzzification is MeanOfMaximum &&
             firing > 0.0 &&
-            activations[rule_index].antecedent_grade == 1.0 {
+            (
+              activations[rule_index].antecedent_grade == 1.0 ||
+              self.connective is Product
+            ) {
             match
               evaluate_antecedent(
                 self.rules[rule_index].antecedent,
@@ -800,7 +1007,7 @@ fn System::mamdani_evaluate(
                 log_loss=true,
               ) {
               Err(e) => return Err(e)
-              Ok(loss) => firing_loss = loss
+              Ok(result) => firing_loss = result.loss
             }
           }
           let plateau = if level == 1.0 &&
@@ -885,7 +1092,15 @@ fn System::mamdani_evaluate(
     let column = Array()
     let losses = Array()
     let shortfalls = Array()
-    let owners = Array()
+    let mass : MassSweep = {
+      ranks: Array(),
+      runs: if defuzzification is Bisector {
+        Array::make(terms.length(), 0)
+      } else {
+        Array()
+      },
+      knots: Array(),
+    }
     for point in 0..<axis.length() {
       let x = axis[point]
       let mut grade = 0.0
@@ -893,30 +1108,22 @@ fn System::mamdani_evaluate(
       column.clear()
       losses.clear()
       shortfalls.clear()
-      let mut owner = -1
-      let mut owner_rank = 0.0
-      for index, term in terms {
+      mass.ranks.clear()
+      let mut best = 0.0
+      for term in terms {
         let implied = term.implied(x, implication, unit)
-        if defuzzification is Bisector && implied > 0.0 {
-          if aggregation is ProbabilisticAggregation && owner != -1 {
-            owner = -2
+        if defuzzification is Bisector {
+          // Compare on the unsnapped ramp: clipping a weaker term at its
+          // own cut can otherwise lift it one bit above a covering ramp.
+          let rank = if implication is MinimumImplication &&
+            implied > 0.0 &&
+            implied == term.firing {
+            clipped_height(term.firing, term.set.membership(x), unit)
           } else {
-            // Rank on the same unrounded ramp for both rules. Snapping
-            // only the weaker term at its cut can otherwise lift it one
-            // bit above a stronger term on that very same side.
-            let rank = if implication is MinimumImplication &&
-              implied == term.firing {
-              clipped_height(term.firing, term.set.membership(x), unit)
-            } else {
-              implied
-            }
-            if owner < 0 ||
-              rank > owner_rank ||
-              (rank == owner_rank && term.prefer(terms[owner])) {
-              owner = index
-              owner_rank = rank
-            }
+            implied
           }
+          mass.ranks.push(rank)
+          best = or_max(best, rank)
         }
         if retain_trace {
           term.grades.push(implied * unit)
@@ -978,40 +1185,27 @@ fn System::mamdani_evaluate(
       }
       aggregate_grades[point] = grade
       if defuzzification is Bisector {
-        owners.push(owner)
-      }
-    }
-    let mass_knots = Array()
-    if defuzzification is Bisector {
-      for i in 0..<axis.length() {
-        let t = owners[i]
-        let interior = t >= 0 &&
-          i > 0 &&
-          i + 1 < axis.length() &&
-          (owners[i - 1] == t || owners[i - 1] == -1) &&
-          (owners[i + 1] == t || owners[i + 1] == -1)
-        let skip = interior &&
-          terms[t].linear_side(axis[i - 1], axis[i + 1], implication)
-        let cut = if interior && !tiny {
-          terms[t].cut_at(axis[i])
+        // A probability union of overlapping terms is not a linear ramp.
+        let surface = if aggregation is ProbabilisticAggregation &&
+          column.length() > 1 {
+          -1.0
         } else {
-          None
+          best
         }
-        let jump = i > 0 &&
-          (
-            (owners[i - 1] == -1 && t >= 0 && terms[t].vertical(axis[i], true)) ||
-            (
-              t == -1 &&
-              owners[i - 1] >= 0 &&
-              terms[owners[i - 1]].vertical(axis[i - 1], false)
-            )
-          )
-        mass_knots.push(MassKnot::{ skip, jump, cut, })
+        mass.advance(
+          terms, axis, aggregate_grades, point, surface, implication, tiny, aggregation,
+          unit,
+        )
       }
     }
     let crisp_value = match
       controller_value(
-        axis, aggregate_grades, defuzzification, peaks, samples, mass_knots,
+        axis,
+        aggregate_grades,
+        defuzzification,
+        peaks,
+        samples,
+        mass.knots,
       ) {
       Err(ZeroArea) => return Err(NoMembershipArea)
       Err(GradeOutOfRange) => return Err(ValueOutsideUnitInterval)
@@ -1201,8 +1395,32 @@ fn PeakSpan::intersection(self : PeakSpan, p : PeakSpan) -> PeakSpan {
 }
 
 ///|
-// The coordinates themselves stay on the public trace axis. Reconstruct
-// just the displacement from the natural top, clipping its residual too.
+// Recover the low bits of a clipped linear boundary relative to its
+// public coordinate. The expansion avoids both cancellation near zero
+// and a lost sub-ulp interval after translating the same ramp.
+fn cut_offset(
+  zero : Double,
+  top : Double,
+  h : Double,
+  delta : Double,
+  x : Double,
+) -> Double {
+  if h == 1.0 {
+    return top - x + (zero - top) * delta
+  }
+  let parts = Array()
+  balance_add(parts, zero)
+  balance_add(parts, -x)
+  balance_product(parts, top, h)
+  balance_product(parts, -zero, h)
+  let mut offset = 0.0
+  for part in parts {
+    offset = offset + part
+  }
+  offset
+}
+
+///|
 fn peak_span(
   set : FuzzySet,
   output : LinguisticVariable,
@@ -1211,16 +1429,17 @@ fn peak_span(
   lo : Double,
   hi : Double,
 ) -> PeakSpan {
-  if h < 0.5 || (h == 1.0 && loss.is_inf()) {
+  if h == 1.0 && loss.is_inf() {
     return span_of(lo, hi)
   }
   let delta = if h == 1.0 { @math.exp(loss) } else { 1.0 - h }
   let (left, right) = match set.shape {
-    Triangle(a, b, d) => (b - lo - (b - a) * delta, b - hi + (d - b) * delta)
+    Triangle(a, b, d) =>
+      (cut_offset(a, b, h, delta, lo), cut_offset(d, b, h, delta, hi))
     Trapezoid(a, b, c, d) =>
-      (b - lo - (b - a) * delta, c - hi + (d - c) * delta)
-    LeftShoulder(a, b) => (0.0, a - hi + (b - a) * delta)
-    RightShoulder(a, b) => (b - lo - (b - a) * delta, 0.0)
+      (cut_offset(a, b, h, delta, lo), cut_offset(d, c, h, delta, hi))
+    LeftShoulder(a, b) => (0.0, cut_offset(b, a, h, delta, hi))
+    RightShoulder(a, b) => (cut_offset(a, b, h, delta, lo), 0.0)
     Gaussian(center, spread) => {
       let radius = if h == 1.0 {
         spread * (@math.exp(0.5 * loss) * 1.4142135623730951)
@@ -1231,12 +1450,16 @@ fn peak_span(
     }
     _ => (0.0, 0.0)
   }
-  let left = if !finite(left) || (lo == output.minimum && left < 0.0) {
+  let left = if !finite(left) ||
+    (lo == output.minimum && left < 0.0) ||
+    (lo == output.maximum && left > 0.0) {
     0.0
   } else {
     left
   }
-  let right = if !finite(right) || (hi == output.maximum && right > 0.0) {
+  let right = if !finite(right) ||
+    (hi == output.maximum && right > 0.0) ||
+    (hi == output.minimum && right < 0.0) {
     0.0
   } else {
     right
@@ -2095,13 +2318,14 @@ pub fn System::activations(
         self.inputs,
         values,
         self.connective,
+        weight=current_rule.weight,
       ) {
       Err(error) => return Err(error)
       Ok(grade) =>
         result.push({
           rule_index: index,
-          antecedent_grade: grade,
-          weighted_grade: grade * current_rule.weight,
+          antecedent_grade: grade.raw,
+          weighted_grade: grade.weighted,
         })
     }
     index = index + 1
@@ -2296,10 +2520,6 @@ fn area_bisector(
     let factor = if pass == 0 { -sy } else { 2.0 * sy }
     let mut start = first
     for end in (first + 1)..<(last + 1) {
-      if !mass_knots.is_empty() && mass_knots[end].jump {
-        start = end
-        continue
-      }
       if end < last && !mass_knots.is_empty() && mass_knots[end].skip {
         continue
       }
@@ -2312,8 +2532,18 @@ fn area_bisector(
         (axis[end] * sx, 0.0),
         -axis[start] * sx,
       )
-      let a = grades[start] * factor
-      let b = grades[end] * factor
+      let a = (if mass_knots.is_empty() {
+          grades[start]
+        } else {
+          mass_knots[start].outgoing
+        }) *
+        factor
+      let b = (if mass_knots.is_empty() {
+          grades[end]
+        } else {
+          mass_knots[end].incoming
+        }) *
+        factor
       balance_product(parts, width, a)
       balance_product(parts, width, b)
       balance_product(parts, tail, a)
@@ -2345,7 +2575,8 @@ fn area_bisector(
           // the documented within-segment area-fraction approximation.
           let mut before = 0.0
           for k in (start + 1)..<(end + 1) {
-            let after = (axis[k] - axis[start]) * sx * (a + grades[k] * factor)
+            let endpoint = if k == end { b } else { grades[k] * factor }
+            let after = (axis[k] - axis[start]) * sx * (a + endpoint)
             if after >= -previous || k == end {
               let fraction = if after > before {
                 or_max(
@@ -2795,24 +3026,29 @@ pub fn System::sugeno_contributions(
         continue
       }
     }
-    let raw = match
+    let grade = match
       evaluate_antecedent(
         current_rule.antecedent,
         self.inputs,
         values,
         self.connective,
+        weight=current_rule.weight,
       ) {
       Err(error) => return Err(error)
       Ok(value) => value
     }
-    if raw > 0.0 && current_rule.weight > 0.0 && !finite(output) {
+    if grade.raw > 0.0 && current_rule.weight > 0.0 && !finite(output) {
       return Err(ValueOutsideDomain(output_name))
     }
     contributions.push({
       rule_index: index,
-      firing_strength: raw * current_rule.weight,
+      firing_strength: grade.weighted,
       consequent_value: output,
-      weighted_value: weighted_term(raw, current_rule.weight, output),
+      weighted_value: if grade.weighted < 1.0e-290 {
+        weighted_term(grade.raw, current_rule.weight, output)
+      } else {
+        grade.weighted * output
+      },
     })
     index = index + 1
   }
