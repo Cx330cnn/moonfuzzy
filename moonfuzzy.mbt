@@ -141,7 +141,11 @@ fn quotient_pair(
 // Fast path when all coordinates fit the same short decimal scale.
 // Check each conversion by exact round-trip; in this range both integer
 // differences are exact. Never snap a nearby binary input to a decimal grid.
-fn decimal_span(x : Double, a : Double, b : Double) -> (Double, Double)? {
+fn decimal_ticks(
+  x : Double,
+  a : Double,
+  b : Double,
+) -> (Double, Double, Double, Double)? {
   let mut d = 1.0
   let bound = or_max(x.abs(), or_max(a.abs(), b.abs()))
   while d <= 1.0e15 && bound * d <= 1.0e15 {
@@ -149,13 +153,21 @@ fn decimal_span(x : Double, a : Double, b : Double) -> (Double, Double)? {
     if i / d == x {
       let l = @math.round(a * d)
       let r = @math.round(b * d)
-      if l / d == a && r / d == b && l != r {
-        return Some((i - l, r - l))
+      if l / d == a && r / d == b {
+        return Some((i, l, r, d))
       }
     }
     d *= 10.0
   }
   None
+}
+
+///|
+fn decimal_span(x : Double, a : Double, b : Double) -> (Double, Double)? {
+  match decimal_ticks(x, a, b) {
+    Some((i, l, r, _)) if l != r => Some((i - l, r - l))
+    _ => None
+  }
 }
 
 ///|
@@ -228,11 +240,11 @@ fn FuzzySet::grade_pair(
       }
     Singleton(x) => if value == x { 1.0 } else { 0.0 }
     Gaussian(center, spread) => {
-      let z = gaussian_z(value, center, spread)
+      let e = gaussian_power(value, center, spread).0
       if inverse {
-        return (-@math.expm1(-0.5 * z * z), 0.0)
+        return (-@math.expm1(e), 0.0)
       }
-      @math.exp(-0.5 * z * z)
+      @math.exp(e)
     }
     Sigmoid(slope, center) => {
       let z = sigmoid_z(value, center, slope)
@@ -259,10 +271,26 @@ fn FuzzySet::grade_pair(
 }
 
 ///|
+// An inexact slope or spread should not change the coordinate system.
+// Subtract common decimal ticks first, even for a reciprocal slope.
+fn separation(x : Double, center : Double) -> Double {
+  if decimal_ticks(x, center, 1.0) is Some((i, c, _, scale)) {
+    (i - c) / scale
+  } else {
+    x - center
+  }
+}
+
+///|
 // A finite pair can have an unrepresentable difference. Scale the two
 // terms separately only in that case, retaining ordinary close differences.
 fn gaussian_z(x : Double, center : Double, spread : Double) -> Double {
-  let d = x - center
+  // Use the same decimal scale as affine premises for ordinary parameters.
+  // In particular 0.3 - 0.2 and 0.4 - 0.3 must describe equal distances.
+  if decimal_ticks(x, center, spread) is Some((i, c, s, _)) {
+    return (i - c) / s
+  }
+  let d = separation(x, center)
   if finite(d) {
     d / spread
   } else {
@@ -271,8 +299,36 @@ fn gaussian_z(x : Double, center : Double, spread : Double) -> Double {
 }
 
 ///|
+// Do not round the standardized distance before squaring it. Two Gaussian
+// factors with offsets 3,4 and one with offset 5 have the same exponent
+// for every common spread. Keep the quotient tail until the AND is folded.
+fn gaussian_power(
+  x : Double,
+  center : Double,
+  spread : Double,
+) -> (Double, Double) {
+  if decimal_ticks(x, center, spread) is Some((i, c, s, _)) {
+    let a = i - c
+    let n = a * a
+    let d = s * s
+    let (q, r) = quotient_pair(
+      (n, product_tail(a, a, n)),
+      (d, product_tail(s, s, d)),
+    )
+    return (-0.5 * q, -0.5 * r)
+  }
+  let z = gaussian_z(x, center, spread)
+  (-0.5 * z * z, 0.0)
+}
+
+///|
 fn sigmoid_z(x : Double, center : Double, slope : Double) -> Double {
-  let d = x - center
+  if decimal_ticks(x, center, slope) is Some((i, c, s, d)) &&
+    d <= 1.0e7 &&
+    ((i - c) * s).abs() <= 4503599627370496.0 {
+    return (i - c) * s / (d * d)
+  }
+  let d = separation(x, center)
   if finite(d) {
     d * slope
   } else {
@@ -344,16 +400,21 @@ pub fn or_max(left : Double, right : Double) -> Double {
 ///|
 /// Combine alternative antecedent grades using the probabilistic sum.
 pub fn or_probabilistic(left : Double, right : Double) -> Double {
-  // Keep the absorbing element 1 exact, without erasing small unions.
-  if left + right <= 1.0 {
-    // The rounded sum may already equal the larger input. Subtracting
-    // the product must never lower the union below either operand.
-    or_max(or_max(left, right), left + right - left * right)
-  } else if left >= right {
-    left + (1.0 - left) * right
-  } else {
-    right + (1.0 - right) * left
+  // Round the union once, retaining both subtraction and product errors.
+  // Otherwise S(0.2,0.375) can fall below the closed half cut.
+  if left == 0.0 || right == 1.0 {
+    return right
   }
+  if right == 0.0 || left == 1.0 {
+    return left
+  }
+  let (a, b) = weight_fraction(left)
+  let (c, d) = weight_fraction(right)
+  combine_precise(
+    quotient_pair((a, 0.0), (b, 0.0)),
+    quotient_pair((c, 0.0), (d, 0.0)),
+    false,
+  ).0
 }
 
 ///|
@@ -546,6 +607,98 @@ fn weight_fraction(w : Double) -> (Double, Double) {
 }
 
 ///|
+// Resolve and group the premise once per traversal. Both floating evaluation
+// and exact comparison must see the same grouping, including negated groups.
+priv enum PremiseStep {
+  Leaf(FuzzySet, Double, Bool)
+  GaussianLog(Double, Bool)
+  Reduce(Bool, Int32)
+}
+
+///|
+fn premise_steps(
+  node : Antecedent,
+  variables : Array[LinguisticVariable],
+  values : Array[Double],
+  connective : Connective,
+  group~ : Bool = true,
+) -> Result[Array[PremiseStep], FuzzyError] {
+  let steps = Array()
+  let todo : Array[(Antecedent, Bool, Bool?, Int32)] = [(node, false, None, -1)]
+  let mut size = 0
+  let exponents : Array[Array[Double]?] = []
+  while !todo.is_empty() {
+    let (current, inverted, parent, start) = todo.pop().unwrap()
+    match current {
+      Is(name, label) => {
+        guard find_variable(variables, name) is Some(i) else {
+          return Err(MissingInput(name))
+        }
+        guard find_set(variables[i], label) is Some(set) else {
+          return Err(MissingSet(name, label))
+        }
+        let x = values[i]
+        // In a Product AND run, multiply Gaussian factors by summing
+        // exponents before rounding exp. The dual OR run combines their
+        // complements. Mixed factors and nested runs stay independent.
+        if group &&
+          connective is Product &&
+          parent == Some(!inverted) &&
+          set.shape is Gaussian(center, spread) {
+          let (e, tail) = gaussian_power(x, center, spread)
+          if e >= -750.0 {
+            let k = exponents.length() - 1
+            let parts = match exponents[k] {
+              Some(a) => a
+              None => {
+                let a = Array()
+                exponents[k] = Some(a)
+                a
+              }
+            }
+            balance_add(parts, e)
+            balance_add(parts, tail)
+            continue
+          }
+        }
+        steps.push(Leaf(set, x, inverted))
+        size += 1
+      }
+      Not(child) => todo.push((child, !inverted, parent, -1))
+      And(left, right) | Or(left, right) => {
+        let both = if connective is Maximum {
+          inverted
+        } else {
+          (current is And(_, _)) != inverted
+        }
+        if start < 0 {
+          if parent != Some(both) {
+            todo.push((current, inverted, parent, size))
+            exponents.push(None)
+          }
+          todo.push((right, inverted, Some(both), -1))
+          todo.push((left, inverted, Some(both), -1))
+        } else {
+          if exponents.pop().unwrap() is Some(parts) {
+            let mut e = 0.0
+            for part in parts {
+              e += part
+            }
+            steps.push(GaussianLog(e, !both))
+            size += 1
+          }
+          if size > start + 1 {
+            steps.push(Reduce(both, start))
+          }
+          size = start + 1
+        }
+      }
+    }
+  }
+  Ok(steps)
+}
+
+///|
 /// Evaluate one proposition tree against an ordered input vector.
 fn evaluate_antecedent(
   node : Antecedent,
@@ -555,31 +708,33 @@ fn evaluate_antecedent(
   weight~ : Double = 1.0,
   log_loss~ : Bool = false,
 ) -> Result[Evaluation, FuzzyError] {
-  // Negations travel to the leaves. Each outermost run of the same
-  // operator reduces a contiguous suffix once, independent of parentheses.
-  // The explicit stack also handles long chains without host recursion.
-  let todo : Array[(Antecedent, Bool, Bool?, Int32)] = [(node, false, None, -1)]
   let results : Array[(Double, Double, Double)] = []
   let exact = -1.0 / 0.0
-  while !todo.is_empty() {
-    let (current, inverted, parent, start) = todo.pop().unwrap()
-    match current {
-      Is(name, label) => {
-        let i = match find_variable(variables, name) {
-          None => return Err(MissingInput(name))
-          Some(i) => i
-        }
-        let set = match find_set(variables[i], label) {
-          None => return Err(MissingSet(name, label))
-          Some(set) => set
-        }
-        let (g, tail) = set.grade_pair(values[i], inverted)
+  let steps = match premise_steps(node, variables, values, connective) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  for step in steps {
+    match step {
+      GaussianLog(e, inverted) => {
+        let g = if inverted { -@math.expm1(e) } else { @math.exp(e) }
         let loss = if !log_loss || g != 1.0 {
           exact
         } else if inverted {
-          set.log_membership(values[i])
+          e
         } else {
-          set.log_complement(values[i])
+          @math.ln(-@math.expm1(e))
+        }
+        results.push((g, loss, 0.0))
+      }
+      Leaf(set, x, inverted) => {
+        let (g, tail) = set.grade_pair(x, inverted)
+        let loss = if !log_loss || g != 1.0 {
+          exact
+        } else if inverted {
+          set.log_membership(x)
+        } else {
+          set.log_complement(x)
         }
         let low = if tail == 0.0 &&
           g > 0.0 &&
@@ -593,69 +748,55 @@ fn evaluate_antecedent(
         }
         results.push((g, loss, low))
       }
-      Not(child) => todo.push((child, !inverted, parent, -1))
-      And(left, right) | Or(left, right) => {
-        let is_and = if connective is Maximum {
-          inverted
-        } else {
-          (current is And(_, _)) != inverted
-        }
-        if start < 0 {
-          if parent != Some(is_and) {
-            todo.push((current, inverted, parent, results.length()))
-          }
-          todo.push((right, inverted, Some(is_and), -1))
-          todo.push((left, inverted, Some(is_and), -1))
-        } else {
-          // Fix the order of non-idempotent operations. A one-bit change
-          // in the height can otherwise select the opposite peak in MOM.
-          if connective is Product && results.length() - start > 2 {
-            let group = Array()
-            while results.length() > start {
-              group.push(results.pop().unwrap())
-            }
-            group.sort()
-            for item in group {
-              results.push(item)
-            }
-          }
-          let mut acc = results.pop().unwrap()
+      Reduce(is_and, start) => {
+        // Fix the order of non-idempotent operations. A one-bit change
+        // in the height can otherwise select the opposite peak in MOM.
+        if connective is Product && results.length() - start > 2 {
+          let group = Array()
           while results.length() > start {
-            let other = results.pop().unwrap()
-            if connective is Product {
-              let (g, residue) = combine_precise(
-                (acc.0, acc.2),
-                (other.0, other.2),
-                is_and,
-              )
-              let loss = if !log_loss {
-                exact
-              } else if is_and {
-                product_loss(acc.1, other.1)
-              } else {
-                union_loss((acc.0, acc.1), (other.0, other.1), g)
-              }
-              acc = (g, loss, residue)
-            } else if acc.0 == other.0 {
-              acc = (
-                acc.0,
-                if is_and {
-                  or_max(acc.1, other.1)
-                } else {
-                  and_min(acc.1, other.1)
-                },
-                if is_and {
-                  and_min(acc.2, other.2)
-                } else {
-                  or_max(acc.2, other.2)
-                },
-              )
-            } else if combine_grade(acc.0, other.0, Minimum, is_and) == other.0 {
-              acc = other
-            }
+            group.push(results.pop().unwrap())
           }
-          results.push(acc)
+          group.sort()
+          for item in group {
+            results.push(item)
+          }
         }
+        let mut acc = results.pop().unwrap()
+        while results.length() > start {
+          let other = results.pop().unwrap()
+          if connective is Product {
+            let (g, residue) = combine_precise(
+              (acc.0, acc.2),
+              (other.0, other.2),
+              is_and,
+            )
+            let loss = if !log_loss {
+              exact
+            } else if is_and {
+              product_loss(acc.1, other.1)
+            } else {
+              union_loss((acc.0, acc.1), (other.0, other.1), g)
+            }
+            acc = (g, loss, residue)
+          } else if acc.0 == other.0 {
+            acc = (
+              acc.0,
+              if is_and {
+                or_max(acc.1, other.1)
+              } else {
+                and_min(acc.1, other.1)
+              },
+              if is_and {
+                and_min(acc.2, other.2)
+              } else {
+                or_max(acc.2, other.2)
+              },
+            )
+          } else if combine_grade(acc.0, other.0, Minimum, is_and) == other.0 {
+            acc = other
+          }
+        }
+        results.push(acc)
       }
     }
   }
@@ -800,6 +941,7 @@ priv struct OutputTerm {
   firing : Double
   residue : Double
   exact_firing : Ratio?
+  gaussian : GaussianSum?
   firing_loss : Double
   firing_tail : Double
   plateau : (Double, Double)?
@@ -1148,11 +1290,11 @@ fn System::mamdani_evaluate(
   let outputs = Array()
   let contributions = Array()
   for output in self.outputs {
-    let base_axis = match
-      uniform_axis(output.minimum, output.maximum, resolution) {
+    let grid = match uniform_axis(output.minimum, output.maximum, resolution) {
       Err(error) => return Err(error)
       Ok(axis) => axis
     }
+    let base_axis : Array[(Double, Bool)] = []
     // Lift a whole output together, never a single rule. When the largest
     // firing is below 1e-290, even summing Int32.MAX such terms leaves the
     // cross-products of the probability union far below one rounding bit.
@@ -1227,12 +1369,18 @@ fn System::mamdani_evaluate(
             }
           }
           let geometric_loss = firing_loss
+          let powers = Array()
           let exact_firing = if !tiny &&
             firing > 0.0 &&
             // A rounded unit still needs the same reconstruction as a
             // scaled copy of the premise on the other side of an area gap.
             (defuzzification is Bisector || defuzzification is MeanOfMaximum) {
-            self.firing_correction(self.rules[rule_index], values, firing)
+            self.firing_correction(
+              self.rules[rule_index],
+              values,
+              firing,
+              powers~,
+            )
           } else {
             None
           }
@@ -1330,19 +1478,30 @@ fn System::mamdani_evaluate(
             // A clipped ramp changes slope at its alpha cut, not at the
             // nearest uniform sample. Keep the two boundaries explicit.
             if defuzzification is Bisector && plateau is Some((left, right)) {
-              base_axis.push(left)
-              base_axis.push(right)
+              base_axis.push((left, false))
+              base_axis.push((right, false))
             }
             if defuzzification is MeanOfMaximum {
               let peak = consequent_peak(
-                set, output, firing, residue, firing_loss, exact_firing, implication,
-                plateau, unit, cut_loss, firing_tail, edge_cut,
+                set,
+                output,
+                firing,
+                residue,
+                firing_loss,
+                exact_firing,
+                implication,
+                plateau,
+                unit,
+                cut_loss,
+                firing_tail,
+                edge_cut,
+                powers.get(0),
               )
               if peak.height > 0.0 {
                 top = Some(peak.span)
                 peaks.push(peak)
-                base_axis.push(peak.span.lo)
-                base_axis.push(peak.span.hi)
+                base_axis.push((peak.span.lo, false))
+                base_axis.push((peak.span.hi, false))
               }
             }
           }
@@ -1351,6 +1510,7 @@ fn System::mamdani_evaluate(
             set,
             residue,
             exact_firing,
+            gaussian: powers.get(0),
             firing,
             firing_loss,
             firing_tail,
@@ -1371,11 +1531,40 @@ fn System::mamdani_evaluate(
       }
       rule_index = rule_index + 1
     }
+    // Sort declared points before display-only neighbors at the same x.
     base_axis.sort()
     let axis = Array()
-    for x in base_axis {
-      if axis.length() == 0 || x > axis[axis.length() - 1] {
+    // Merge the original grid with the extra shape/cut knots. A grid
+    // coordinate rounded to Double is not the original fraction i/(n-1).
+    // Keep that provenance for comparisons, but let declared knots win
+    // collisions. The trace still exposes the same sorted Double axis.
+    let indices = Array()
+    let indexed = !(defuzzification is SampledCentroid) && !tiny
+    let mut next = 0
+    for i, x in grid {
+      while next < base_axis.length() && base_axis[next].0 <= x {
+        let (point, neighbor) = base_axis[next]
+        if axis.is_empty() || point > axis[axis.length() - 1] {
+          axis.push(point)
+          if indexed {
+            indices.push(
+              if !neighbor {
+                -1
+              } else if point == x {
+                i
+              } else {
+                -2
+              },
+            )
+          }
+        }
+        next += 1
+      }
+      if axis.is_empty() || x > axis[axis.length() - 1] {
         axis.push(x)
+        if indexed {
+          indices.push(i)
+        }
       }
     }
     let aggregate_grades = Array::make(axis.length(), 0.0)
@@ -1510,6 +1699,17 @@ fn System::mamdani_evaluate(
         )
       }
     }
+    if indexed && defuzzification is Bisector {
+      // Vertical edges already have independent left and right limits.
+      // Their synthetic exterior points belong in the trace, not in the
+      // quadrature of overlapping curves. A real grid or shape point at
+      // the same coordinate was retained by the merge above.
+      for i, index in indices {
+        if index == -2 {
+          mass.knots[i] = { ..mass.knots[i], skip: true, }
+        }
+      }
+    }
     let crisp_value = match
       controller_value(
         axis,
@@ -1521,7 +1721,13 @@ fn System::mamdani_evaluate(
         if tiny || (!(defuzzification is Bisector) && !sampled_union) {
           None
         } else {
-          Some({ terms, implication, aggregation, })
+          Some({
+            terms,
+            implication,
+            aggregation,
+            indices,
+            segments: resolution - 1,
+          })
         },
       ) {
       Err(ZeroArea) => return Err(NoMembershipArea)
@@ -1557,7 +1763,7 @@ fn System::mamdani_evaluate(
 // Include intrinsic support/peak/plateau landmarks of active consequents. The
 // requested uniform base grid remains intact; inactive rules cannot refine it.
 fn add_shape_knots(
-  axis : Array[Double],
+  axis : Array[(Double, Bool)],
   shape : MembershipShape,
   minimum : Double,
   maximum : Double,
@@ -1580,11 +1786,20 @@ fn add_shape_knots(
         points.push(exterior_neighbor(center, false))
         points.push(exterior_neighbor(center, true))
       }
+      // Round each generated landmark only once. A rounded product then
+      // a rounded translation can split the heights of mirrored samples.
+      let ticks = decimal_ticks(center, step, 1.0)
       let mut i = 1
       while i <= 1024 {
-        let distance = step * i.to_double()
-        points.push(center - distance)
-        points.push(center + distance)
+        if ticks is Some((c, d, _, scale)) &&
+          c.abs() + d * i.to_double() <= 4503599627370496.0 {
+          points.push((c - d * i.to_double()) / scale)
+          points.push((c + d * i.to_double()) / scale)
+        } else {
+          let distance = step * i.to_double()
+          points.push(center - distance)
+          points.push(center + distance)
+        }
         if i >= 40 && shape is Gaussian(_, _) {
           break
         }
@@ -1594,9 +1809,10 @@ fn add_shape_knots(
     }
     LeftShoulder(a, b) | RightShoulder(a, b) => [a, b]
   }
-  for x in knots {
+  let polygon = shape is Triangle(_, _, _) || shape is Trapezoid(_, _, _, _)
+  for i, x in knots {
     if finite(x) && x >= minimum && x <= maximum {
-      axis.push(x)
+      axis.push((x, polygon && i >= 4))
     }
   }
 }
@@ -1794,6 +2010,20 @@ fn FuzzySet::endpoint_cut(
     Some(c) => c
     None => rational(level)
   }
+  // At half-height the sigmoid cut is the declared center. Solving for
+  // a width from the endpoint would manufacture a second, nearby knot.
+  if self.shape is Sigmoid(slope, center) &&
+    cap.n * 2N == cap.d &&
+    center >= output.minimum &&
+    center <= output.maximum {
+    return Some(
+      if slope > 0.0 {
+        span_of(center, output.maximum)
+      } else {
+        span_of(output.minimum, center)
+      },
+    )
+  }
   let peak = self.nonlinear_grade(edge, false, extended=true)
   guard cap.n > 0N && peak.larger(cap) else { return None }
   let diff = peak - cap
@@ -1959,10 +2189,7 @@ fn log_logistic(z : Double) -> Double {
 fn FuzzySet::log_membership(self : FuzzySet, x : Double) -> Double {
   match self.shape {
     Sigmoid(slope, center) => log_logistic(sigmoid_z(x, center, slope))
-    Gaussian(center, spread) => {
-      let z = gaussian_z(x, center, spread)
-      -0.5 * z * z
-    }
+    Gaussian(center, spread) => gaussian_power(x, center, spread).0
     _ => @math.ln(self.membership(x))
   }
 }
@@ -2061,6 +2288,7 @@ fn consequent_peak(
   cut_loss : Double,
   firing_tail : Double,
   edge_cut : PeakSpan?,
+  gaussian : GaussianSum?,
 ) -> PeakRegion {
   // An attained height has zero deficit, i.e. log(0) = -infinity.
   let exact = -1.0 / 0.0
@@ -2132,8 +2360,15 @@ fn consequent_peak(
       Some(f) => f
       None => rational(firing)
     }
-    let g = set.peak_grade(x, coordinate_ratio(x))
-    let rank = if implication is ProductImplication {
+    let at = coordinate_ratio(x)
+    let g = set.peak_grade(x, at)
+    let rank = if implication is ProductImplication &&
+      gaussian is Some(series) &&
+      set.shape is Gaussian(c, s) &&
+      series.with_output(at, c, s) is Some(joined) &&
+      joined.evaluate() is Some(h) {
+      h
+    } else if implication is ProductImplication {
       cap * g
     } else if cap.larger(g) {
       g
@@ -2396,7 +2631,7 @@ fn controller_value(
           relative.clear()
           let h = m.height(
             axis[i],
-            coordinate_ratio(axis[i]),
+            m.exact_x(axis, i, None),
             None,
             hidden~,
             relative~,
@@ -2672,7 +2907,12 @@ fn linear_value(
     } else if product.abs() < 1.0e-290 && a != 0.0 && x != 0.0 {
       small = compensated_add(small, a * power * (x * power))
     } else {
-      middle = compensated_add(middle, product)
+      // Preserve the bits lost before the addition as well. For example
+      // (n-1)*(n+1) can round to n*n while their difference is -1.
+      middle = compensated_add(
+        compensated_add(middle, product),
+        product_tail(a, x, product),
+      )
     }
   }
   let normal = middle.0 + middle.1
@@ -3398,6 +3638,24 @@ priv struct MassModel {
   terms : Array[OutputTerm]
   implication : Implication
   aggregation : Aggregation
+  indices : Array[Int32]
+  segments : Int32
+}
+
+///|
+fn MassModel::sample_position(
+  self : MassModel,
+  axis : Array[Double],
+  k : Int32,
+) -> Ratio {
+  let i = self.indices[k]
+  if i <= 0 || i == self.segments {
+    return coordinate_ratio(axis[k])
+  }
+  let left = coordinate_ratio(axis[0])
+  let right = coordinate_ratio(axis[axis.length() - 1])
+  left +
+  (right - left) * ratio(BigInt::from_int(i), BigInt::from_int(self.segments))
 }
 
 ///|
@@ -3444,6 +3702,216 @@ fn weight_ratio(value : Double) -> Ratio {
 }
 
 ///|
+// Product and probabilistic OR form polynomials in Gaussian grades.
+// Keep a small sum of c*exp(e) until after like powers have cancelled:
+// exp(a)*exp(a) and exp(2*a) must compare alike even inside a union.
+// Bound the expansion: this refinement must not grow exponentially.
+priv struct GaussianSum {
+  terms : Array[(Ratio, Ratio)]
+  factored : Ratio?
+}
+
+///|
+fn GaussianSum::add_term(self : GaussianSum, e : Ratio, c : Ratio) -> Bool {
+  if c.n == 0N {
+    return true
+  }
+  for i, pair in self.terms {
+    let (key, weight) = pair
+    if e.n == key.n && e.d == key.d {
+      let combined = weight + c
+      if combined.n.abs().bit_length() > 4096 || combined.d.bit_length() > 4096 {
+        return false
+      }
+      if combined.n == 0N {
+        let last = self.terms.pop().unwrap()
+        if i < self.terms.length() {
+          self.terms[i] = last
+        }
+      } else {
+        self.terms[i] = (key, combined)
+      }
+      return true
+    }
+  }
+  if self.terms.length() >= 32 {
+    return false
+  }
+  self.terms.push((e, c))
+  true
+}
+
+///|
+fn GaussianSum::combine(
+  a : GaussianSum,
+  b : GaussianSum,
+  both : Bool,
+) -> GaussianSum? {
+  let zero = rational(0.0)
+  let out : GaussianSum = { terms: [], factored: None, }
+  if !both {
+    for side in [a, b] {
+      for pair in side.terms {
+        if !out.add_term(pair.0, pair.1) {
+          return None
+        }
+      }
+    }
+  }
+  for p in a.terms {
+    for q in b.terms {
+      if p.0.d.bit_length() + q.0.d.bit_length() > 4096 ||
+        p.1.d.bit_length() + q.1.d.bit_length() > 4096 ||
+        p.1.n.abs().bit_length() + q.1.n.abs().bit_length() > 4096 {
+        return None
+      }
+      let c = p.1 * q.1
+      if !out.add_term(p.0 + q.0, if both { c } else { zero - c }) {
+        return None
+      }
+    }
+  }
+
+  // Collapse an affine expression of a single exponential (including
+  // products that add powers). Never numerically sum the alternating
+  // expansion of (1-exp(e))^n: its terms may dwarf the whole result.
+  let mut nonconstant = 0
+  for p in out.terms {
+    if p.0.n != 0N {
+      nonconstant += 1
+    }
+  }
+  if nonconstant > 1 {
+    guard a.evaluate() is Some(x) &&
+      b.evaluate() is Some(y) &&
+      x.d.bit_length() + y.d.bit_length() <= 4096 else {
+      return None
+    }
+    let h = if both { x * y } else { x + y - x * y }
+    return Some({ terms: out.terms, factored: Some(h), })
+  }
+  Some(out)
+}
+
+///|
+fn GaussianSum::constant(c : Ratio) -> GaussianSum {
+  { terms: [(rational(0.0), c)], factored: None, }
+}
+
+///|
+fn GaussianSum::scaled(self : GaussianSum, c : Ratio) -> GaussianSum {
+  if c.n == c.d {
+    return self
+  }
+  {
+    terms: self.terms.map(p => (p.0, p.1 * c)),
+    factored: self.factored.map(h => h * c),
+  }
+}
+
+///|
+// Compare products in the same exponent space, even when their factors
+// straddle the rule boundary (a premise and a domain-limited consequent).
+fn gaussian_exponent(at : Ratio, center : Double, width : Double) -> Ratio {
+  let s = coordinate_ratio(width)
+  let z = (at - coordinate_ratio(center)) * ratio(s.d, s.n)
+  ratio(-z.n * z.n, 2N * z.d * z.d)
+}
+
+///|
+fn GaussianSum::with_output(
+  self : GaussianSum,
+  at : Ratio,
+  center : Double,
+  width : Double,
+) -> GaussianSum? {
+  let e = gaussian_exponent(at, center, width)
+  if e.n == 0N {
+    return Some(self)
+  }
+  self.combine({ terms: [(e, rational(1.0))], factored: None, }, true)
+}
+
+///|
+fn gaussian_sum(
+  steps : Array[PremiseStep],
+  extended : Bool,
+  product : Bool,
+) -> GaussianSum? {
+  let zero = rational(0.0)
+  let one = rational(1.0)
+  let stack : Array[GaussianSum] = []
+  for step in steps {
+    match step {
+      Reduce(both, start) =>
+        while stack.length() > start + 1 {
+          let b = stack.pop().unwrap()
+          let a = stack.pop().unwrap()
+          if product {
+            guard a.combine(b, both) is Some(out) else { return None }
+            stack.push(out)
+          } else {
+            // min/max selects an existing factor; keep its original power.
+            guard a.evaluate() is Some(x) && b.evaluate() is Some(y) else {
+              return None
+            }
+            stack.push(if x.larger(y) == both { b } else { a })
+          }
+        }
+      _ => {
+        let s : GaussianSum = { terms: [], factored: None, }
+        // Keep rational powers through both AND and OR. Rounding a sum
+        // of powers here would distinguish identical terms after expansion.
+        if step is Leaf(set, x, inverse) &&
+          set.shape is Gaussian(center, spread) {
+          let power = gaussian_exponent(coordinate_ratio(x), center, spread)
+          if inverse {
+            ignore(s.add_term(zero, one))
+          }
+          ignore(s.add_term(power, if inverse { zero - one } else { one }))
+          stack.push(s)
+          continue
+        }
+        let (e, c, inv) = match step {
+          GaussianLog(log, inverse) => (log, one, inverse)
+          Leaf(set, x, inverse) if set.shape is Sigmoid(_, _) =>
+            (0.0, set.nonlinear_grade(x, inverse, extended~), false)
+          Leaf(set, x, inverse) =>
+            (0.0, set.linear_grade(x, coordinate_ratio(x)), inverse)
+          _ => return None
+        }
+        if inv {
+          ignore(s.add_term(zero, one))
+        }
+        if finite(e) {
+          ignore(s.add_term(rational(e), if inv { zero - c } else { c }))
+        }
+        stack.push(s)
+      }
+    }
+  }
+  Some(stack[0])
+}
+
+///|
+fn GaussianSum::evaluate(self : GaussianSum) -> Ratio? {
+  if self.factored is Some(_) {
+    return self.factored
+  }
+  let mut total = rational(0.0)
+  for pair in self.terms {
+    let e = pair.0.approx()
+    let g = nonlinear_ratio(@math.exp(e), -@math.expm1(e))
+    total = total + pair.1 * g
+  }
+  if total.n < 0N || total.n > total.d {
+    None
+  } else {
+    Some(total)
+  }
+}
+
+///|
 // Reconstruct a weighted strength from the original inputs, not its printed
 // Double. S(a,b) in a premise and S(a,b) across rules must have the same
 // value. Use an explicit stack; bound the extra work for long products.
@@ -3453,19 +3921,44 @@ fn System::firing_correction(
   values : Array[Double],
   firing : Double,
   extended~ : Bool = false,
+  powers~ : Array[GaussianSum] = [],
 ) -> Ratio? {
-  let todo = [(rule.antecedent, false, false)]
   let stack : Array[Ratio] = []
   let one = rational(1.0)
-  while !todo.is_empty() {
-    let (node, done, inverse) = todo.pop().unwrap()
-    match node {
-      Is(name, label) => {
-        guard find_variable(self.inputs, name) is Some(i) else { return None }
-        guard find_set(self.inputs[i], label) is Some(set) else { return None }
-        // Use the same leaf value for area and peak comparisons. An
-        // interior ramp can round to 1 without reaching its plateau.
-        let x = values[i]
+  guard premise_steps(
+      rule.antecedent,
+      self.inputs,
+      values,
+      self.connective,
+      group=false,
+    )
+    is Ok(steps) else {
+    return None
+  }
+  if steps
+    .iter()
+    .any(s => {
+      s is GaussianLog(_, _) ||
+      (s is Leaf(set, _, _) && set.shape is Gaussian(_, _))
+    }) &&
+    gaussian_sum(steps, extended, self.connective is Product) is Some(g) &&
+    g.evaluate() is Some(h) {
+    let weight = weight_ratio(rule.weight)
+    powers.push(g.scaled(weight))
+    let exact = h * weight
+    let visible = rational(firing)
+    if exact.n == visible.n && exact.d == visible.d {
+      return None
+    }
+    return Some(exact)
+  }
+  for step in steps {
+    match step {
+      GaussianLog(e, inverse) => {
+        let h = nonlinear_ratio(@math.exp(e), -@math.expm1(e))
+        stack.push(if inverse { one - h } else { h })
+      }
+      Leaf(set, x, inverse) =>
         if set.shape is Gaussian(_, _) || set.shape is Sigmoid(_, _) {
           stack.push(set.nonlinear_grade(x, inverse, extended~))
         } else {
@@ -3476,17 +3969,10 @@ fn System::firing_correction(
           }
           stack.push(if inverse { one - h } else { h })
         }
-      }
-      Not(child) => todo.push((child, false, !inverse))
-      And(left, right) | Or(left, right) =>
-        if done {
+      Reduce(both, start) =>
+        while stack.length() > start + 1 {
           let b = stack.pop().unwrap()
           let a = stack.pop().unwrap()
-          let both = if self.connective is Maximum {
-            inverse
-          } else {
-            (node is And(_, _)) != inverse
-          }
           if self.connective is Product {
             if a.d.bit_length() + b.d.bit_length() > 4096 {
               return None
@@ -3496,10 +3982,6 @@ fn System::firing_correction(
             let smaller = both
             stack.push(if a.larger(b) == smaller { b } else { a })
           }
-        } else {
-          todo.push((node, true, inverse))
-          todo.push((right, false, inverse))
-          todo.push((left, false, inverse))
         }
     }
   }
@@ -3513,8 +3995,14 @@ fn System::firing_correction(
 }
 
 ///|
-fn MassModel::exact_x(self : MassModel, x : Double, knot : MassKnot) -> Ratio {
-  match knot.cut {
+fn MassModel::exact_x(
+  self : MassModel,
+  axis : Array[Double],
+  k : Int32,
+  cut : (Double, Double, Double)?,
+) -> Ratio {
+  let x = axis[k]
+  match cut {
     None => {
       // A probability union can change its moving term at a shared
       // cut. Neither adjacent ramp owns this vertex by itself. Recover
@@ -3524,6 +4012,27 @@ fn MassModel::exact_x(self : MassModel, x : Double, knot : MassKnot) -> Ratio {
       let mut count = 0
       if self.implication is MinimumImplication {
         for term in self.terms {
+          // Gaussian and sigmoid clips retain the displacement from their
+          // center in the peak span. The two reflected coordinates may
+          // have different ulps, so do not subtract their rounded labels.
+          if !term.omit &&
+            (
+              term.set.shape is Gaussian(_, _) ||
+              term.set.shape is Sigmoid(_, _)
+            ) &&
+            term.top is Some(span) &&
+            (span.lo == x || span.hi == x) &&
+            span.lo != span.hi {
+            let delta = if span.lo == x { span.left } else { span.right }
+            if delta.n != 0N {
+              let at = coordinate_ratio(x) + delta
+              if shared is Some(prev) && (prev.n != at.n || prev.d != at.d) {
+                return coordinate_ratio(x)
+              }
+              shared = Some(at)
+              count += 1
+            }
+          }
           if !term.omit && term.cut_at(x) is Some((zero, top, h)) {
             let cap = match term.exact_firing {
               Some(f) => f
@@ -3542,10 +4051,10 @@ fn MassModel::exact_x(self : MassModel, x : Double, knot : MassKnot) -> Ratio {
           }
         }
       }
-      if count > 1 && shared is Some(at) {
+      if count > 0 && k != 0 && k + 1 < axis.length() && shared is Some(at) {
         at
       } else {
-        coordinate_ratio(x)
+        self.sample_position(axis, k)
       }
     }
     Some((zero, top, h)) => {
@@ -3556,7 +4065,7 @@ fn MassModel::exact_x(self : MassModel, x : Double, knot : MassKnot) -> Ratio {
       let mut cap = rational(h)
       let mut found = false
       for term in self.terms {
-        if !term.omit && term.cut_at(x) == knot.cut {
+        if !term.omit && term.cut_at(x) == cut {
           let value = match term.exact_firing {
             Some(f) => f
             None => rational(term.firing)
@@ -3602,9 +4111,16 @@ fn FuzzySet::nonlinear_grade(
     }
   }
   if g <= 0.5 {
+    return rational(g)
+  }
+  nonlinear_ratio(g, self.grade_pair(x, !inverse).0)
+}
+
+///|
+fn nonlinear_ratio(g : Double, gap : Double) -> Ratio {
+  if g <= 0.5 {
     rational(g)
   } else {
-    let gap = self.grade_pair(x, !inverse).0
     let one = rational(1.0)
     if gap < min_normal {
       one
@@ -3616,10 +4132,16 @@ fn FuzzySet::nonlinear_grade(
 
 ///|
 fn FuzzySet::peak_grade(self : FuzzySet, x : Double, at : Ratio) -> Ratio {
-  if self.shape is Sigmoid(_, _) || self.shape is Gaussian(_, _) {
-    self.nonlinear_grade(x, false)
-  } else {
-    self.linear_grade(x, at)
+  match self.shape {
+    Gaussian(center, width) => {
+      let e = gaussian_exponent(at, center, width).approx()
+      nonlinear_ratio(@math.exp(e), -@math.expm1(e))
+    }
+    Sigmoid(slope, center) => {
+      let z = ((at - coordinate_ratio(center)) * coordinate_ratio(slope)).approx()
+      nonlinear_ratio(logistic(z), logistic(-z))
+    }
+    _ => self.linear_grade(x, at)
   }
 }
 
@@ -3644,6 +4166,8 @@ fn MassModel::height(
   relative~ : Array[Double] = [],
 ) -> Ratio {
   let mut value = rational(0.0)
+  let mut powers : GaussianSum? = None
+  let mut expand = true
   for term in self.terms {
     if term.omit ||
       term.firing == 0.0 ||
@@ -3665,10 +4189,24 @@ fn MassModel::height(
     } else {
       nominal
     }
+    // On the peak path the product can span the premise and output. Keep
+    // the joined powers for a subsequent probabilistic union as well.
+    let joined = if incoming is None &&
+      self.implication is ProductImplication &&
+      term.gaussian is Some(series) &&
+      term.set.shape is Gaussian(c, s) &&
+      cap.n == nominal.n &&
+      cap.d == nominal.d {
+      series.with_output(at, c, s)
+    } else {
+      None
+    }
     // For area comparisons, an internal ramp knot can be just to the
     // left or right of several coinciding cuts. Clamp the exact affine
     // value, never the rounded plateau label of just one adjacent segment.
-    let h = if self.implication is MinimumImplication &&
+    let h = if joined is Some(series) && series.evaluate() is Some(product) {
+      product
+    } else if self.implication is MinimumImplication &&
       (incoming is None || term.set.ramp(x) is None) &&
       term.plateau is Some((lo, hi)) &&
       x >= lo &&
@@ -3726,8 +4264,38 @@ fn MassModel::height(
         value = h
       }
     } else {
+      // S(a,b) across rules and S(a,b) in one premise must use the
+      // same powers. Only retain a firing factor when it survived clipping.
+      // If expansion exceeds its budget, fall back for the entire column.
+      if expand && (powers is Some(_) || term.gaussian is Some(_)) {
+        let part = if joined is Some(series) {
+          series
+        } else if term.gaussian is Some(g) &&
+          nominal.n > 0N &&
+          cap.n == nominal.n &&
+          cap.d == nominal.d &&
+          (
+            self.implication is ProductImplication ||
+            (h.n == cap.n && h.d == cap.d)
+          ) {
+          g.scaled(h * ratio(nominal.d, nominal.n))
+        } else {
+          GaussianSum::constant(h)
+        }
+        powers = match powers {
+          None if value.n == 0N => Some(part)
+          None => GaussianSum::constant(value).combine(part, false)
+          Some(prev) => prev.combine(part, false)
+        }
+        if powers is None {
+          expand = false
+        }
+      }
       value = value + h - value * h
     }
+  }
+  if powers is Some(series) && series.evaluate() is Some(result) {
+    return result
   }
   value
 }
@@ -3832,7 +4400,8 @@ fn MassModel::gap_balance(
       break
     }
     for term in self.terms {
-      if term.exact_firing is Some(_) ||
+      if term.gaussian is Some(_) ||
+        term.exact_firing is Some(_) ||
         (
           self.implication is MinimumImplication &&
           term.firing > 0.0 &&
@@ -3858,12 +4427,12 @@ fn MassModel::gap_balance(
   }
   let mut sum = rational(0.0)
   let mut start = first
-  let mut left = self.exact_x(axis[first], knots[first])
+  let mut left = self.exact_x(axis, first, knots[first].cut)
   for end in (first + 1)..<(last + 1) {
     if end < last && knots[end].skip {
       continue
     }
-    let right = self.exact_x(axis[end], knots[end])
+    let right = self.exact_x(axis, end, knots[end].cut)
     if knots[start].outgoing.value > 0.0 || knots[end].incoming.value > 0.0 {
       let mass = match self.clipped_mass(axis[start], axis[end], left, right) {
         Some(exact) => exact
@@ -4362,7 +4931,7 @@ pub fn System::coverage(
   let uncovered = Array()
   let mut covered = 0
   let mut weakest = 1.0
-  let mut total = 0.0
+  let mut total = (0.0, 0.0)
   let mut sample_index = 0
   while sample_index < samples.length() {
     let activations = match self.activations(samples[sample_index]) {
@@ -4375,7 +4944,7 @@ pub fn System::coverage(
         strongest = activation.weighted_grade
       }
     }
-    total = total + strongest
+    total = compensated_add(total, strongest)
     if strongest >= threshold {
       covered = covered + 1
     } else {
@@ -4391,7 +4960,7 @@ pub fn System::coverage(
     covered_samples: covered,
     uncovered_indices: uncovered,
     weakest_strength: weakest,
-    average_strength: total / samples.length().to_double(),
+    average_strength: quotient_pair(total, (samples.length().to_double(), 0.0)).0,
   })
 }
 

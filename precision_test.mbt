@@ -3793,3 +3793,626 @@ test "coincident two-thirds cuts are one exact breakpoint in the probability sum
     }
   }
 }
+
+///|
+test "mirror gaps keep the first bisector across grid changes and translations" {
+  let x = @moonfuzzy.variable("x", 0, 1, [
+    @moonfuzzy.right_shoulder("a", 0, 1).unwrap(),
+    @moonfuzzy.left_shoulder("b", 1, 2).unwrap(),
+  ]).unwrap()
+  for offset in [0.0, -50.0, 0.3] {
+    let y = @moonfuzzy.variable("y", offset, 100 + offset, [
+      @moonfuzzy.triangle("l1", 10 + offset, 20 + offset, 30 + offset).unwrap(),
+      @moonfuzzy.triangle("l2", 10 + offset, 15 + offset, 25 + offset).unwrap(),
+      @moonfuzzy.triangle("r1", 70 + offset, 80 + offset, 90 + offset).unwrap(),
+      @moonfuzzy.triangle("r2", 75 + offset, 85 + offset, 90 + offset).unwrap(),
+    ]).unwrap()
+    let a = @moonfuzzy.is_set("x", "a")
+    let b = @moonfuzzy.is_set("x", "b")
+    let l1 = @moonfuzzy.rule(a, @moonfuzzy.mamdani("y", "l1"), 1).unwrap()
+    let l2 = @moonfuzzy.rule(b, @moonfuzzy.mamdani("y", "l2"), 1).unwrap()
+    let r1 = @moonfuzzy.rule(a, @moonfuzzy.mamdani("y", "r1"), 1).unwrap()
+    let r2 = @moonfuzzy.rule(b, @moonfuzzy.mamdani("y", "r2"), 1).unwrap()
+    let m = @moonfuzzy.system(
+      [x],
+      [y],
+      [l1, l2, r1, r2],
+      @moonfuzzy.min_max_connective(),
+    ).unwrap()
+    for
+      g in [
+        @moonfuzzy.maximum_aggregation(),
+        @moonfuzzy.probabilistic_aggregation(),
+      ] {
+      for k in [11, 12, 13, 24, 1000, 1001] {
+        let z = m
+          .infer_mamdani_trace(
+            [1],
+            k,
+            @moonfuzzy.minimum_implication(),
+            g,
+            @moonfuzzy.Bisector,
+          )
+          .unwrap().outputs[0]
+        assert_eq(z.crisp_value, 30 + offset)
+        assert_eq(
+          m
+          .infer_mamdani_with(
+            [1],
+            k,
+            @moonfuzzy.product_implication(),
+            g,
+            @moonfuzzy.Bisector,
+          )
+          .unwrap()[0],
+          30 + offset,
+        )
+      }
+    }
+    // A real one-bit difference must not be treated as a symmetric tie.
+    let weak = @moonfuzzy.rule(
+      a,
+      @moonfuzzy.mamdani("y", "l1"),
+      0.9999999999999999,
+    ).unwrap()
+    let uneven = @moonfuzzy.system(
+      [x],
+      [y],
+      [weak, l2, r1, r2],
+      @moonfuzzy.min_max_connective(),
+    ).unwrap()
+    for
+      g in [
+        @moonfuzzy.maximum_aggregation(),
+        @moonfuzzy.probabilistic_aggregation(),
+      ] {
+      assert_true(
+        uneven
+        .infer_mamdani_with(
+          [1],
+          12,
+          @moonfuzzy.product_implication(),
+          g,
+          @moonfuzzy.Bisector,
+        )
+        .unwrap()[0] >=
+        70 + offset,
+      )
+    }
+  }
+}
+
+///|
+test "equal Gaussian distances and products rank together without merging distinct peaks" {
+  let y = @moonfuzzy.variable("y", 0, 100, [
+    @moonfuzzy.triangle("lo", 10, 20, 30).unwrap(),
+    @moonfuzzy.triangle("hi", 70, 80, 90).unwrap(),
+  ]).unwrap()
+  let a = @moonfuzzy.is_set("x", "A")
+  let b = @moonfuzzy.is_set("x", "B")
+  let p = @moonfuzzy.both(a, a)
+  let hi = @moonfuzzy.rule(b, @moonfuzzy.mamdani("y", "hi"), 1).unwrap()
+  for
+    (ca, cb, s, t, u, cond, expected) in [
+      (0.2, 0.4, 0.1, 0.1, 0.3, a, 50.0),
+      (2.0, 4.0, 1.0, 1.0, 3.0, a, 50.0),
+      (0.2, 0.4, 0.1, 0.1, 0.31, a, 80.0),
+      (0.0, 0.0, 2.0, 1.0, 0.75, @moonfuzzy.both(p, p), 50.0),
+      (
+        0.0,
+        0.0,
+        2.0,
+        1.0,
+        0.75,
+        @moonfuzzy.both(@moonfuzzy.both(p, p), @moonfuzzy.is_set("x", "on")),
+        50.0,
+      ),
+    ] {
+    let x = @moonfuzzy.variable("x", 0, 10, [
+      @moonfuzzy.gaussian("A", ca, s).unwrap(),
+      @moonfuzzy.gaussian("B", cb, t).unwrap(),
+      @moonfuzzy.left_shoulder("on", 10, 11).unwrap(),
+    ]).unwrap()
+    let lo = @moonfuzzy.rule(cond, @moonfuzzy.mamdani("y", "lo"), 1).unwrap()
+    let m = @moonfuzzy.system(
+      [x],
+      [y],
+      [lo, hi],
+      @moonfuzzy.product_probabilistic_connective(),
+    ).unwrap()
+    for k in [2, 101] {
+      let trace = m
+        .infer_mamdani_trace(
+          [u],
+          k,
+          @moonfuzzy.product_implication(),
+          @moonfuzzy.maximum_aggregation(),
+          @moonfuzzy.MeanOfMaximum,
+        )
+        .unwrap()
+      assert_eq(trace.outputs[0].crisp_value, expected)
+      if expected == 50 {
+        assert_eq(
+          m.activations([u]).unwrap()[0].weighted_grade,
+          m.activations([u]).unwrap()[1].weighted_grade,
+        )
+      }
+    }
+  }
+}
+
+///|
+test "probability sums preserve ordering and repeated coverage stays at its mean" {
+  let a = @moonfuzzy.or_probabilistic(0.2, 0.375)
+  assert_eq(a, 0.5)
+  assert_true(
+    @moonfuzzy.or_probabilistic(0.3 - 0.2, 0.4) <=
+    @moonfuzzy.or_probabilistic(0.1, 0.4),
+  )
+  let x = @moonfuzzy.variable("x", 0, 2, [@moonfuzzy.singleton("t", 1).unwrap()]).unwrap()
+  let y = @moonfuzzy.variable("y", 0, 10, []).unwrap()
+  for w in [a, 0.1, 0.7, 0.9] {
+    let r = @moonfuzzy.rule(
+      @moonfuzzy.is_set("x", "t"),
+      @moonfuzzy.sugeno_constant("y", 7),
+      w,
+    ).unwrap()
+    let s = @moonfuzzy.system(
+      [x],
+      [y],
+      [r],
+      @moonfuzzy.product_probabilistic_connective(),
+    ).unwrap()
+    for n in [3, 11, 1000] {
+      let rows = Array::make(n, [1.0])
+      let c = s.coverage(rows, w).unwrap()
+      assert_eq(c.average_strength, c.weakest_strength)
+      assert_eq(
+        s.coverage(rows, c.average_strength).unwrap().covered_samples,
+        n,
+      )
+    }
+  }
+}
+
+///|
+// The low part of (n+1)*(n-1) must survive cancellation against n*n.
+test "opposing Sugeno products retain the sign of the residual" {
+  let a = @moonfuzzy.variable("a", 0, 200000000, [
+    @moonfuzzy.right_shoulder("on", 0, 1).unwrap(),
+  ]).unwrap()
+  let b = @moonfuzzy.variable("b", 0, 200000000, []).unwrap()
+  let y = @moonfuzzy.variable("y", -1, 1, []).unwrap()
+  let c = @moonfuzzy.sugeno_linear("y", 0.5, [99999999, -100000000])
+  let r = @moonfuzzy.rule(@moonfuzzy.is_set("a", "on"), c, 1).unwrap()
+  let s = @moonfuzzy.system([a, b], [y], [r], @moonfuzzy.min_max_connective()).unwrap()
+  let row : Array[Double] = [100000001, 100000000]
+  let one = s.infer_sugeno(row).unwrap()[0]
+  let batch = s.infer_sugeno_batch([row]).unwrap()[0][0]
+  let term = s.sugeno_contributions("y", row).unwrap()[0].consequent_value
+  assert_eq(one, -0.5)
+  assert_eq(batch, -0.5)
+  assert_eq(term, -0.5)
+}
+
+///|
+test "nonlinear equal arguments keep both labels and closed endpoint cuts" {
+  for
+    (a, b, h) in [
+      (
+        @moonfuzzy.gaussian("A", -0.6, 0.6).unwrap(),
+        @moonfuzzy.gaussian("B", 0.9, 0.4).unwrap(),
+        0.3246524673583497,
+      ),
+      (
+        @moonfuzzy.sigmoid("A", -1.5, -1.1).unwrap(),
+        @moonfuzzy.sigmoid("B", 3.5, 0.9).unwrap(),
+        0.1090968211956129,
+      ),
+    ] {
+    let v = @moonfuzzy.variable("x", -2, 2, [a, b]).unwrap()
+    assert_eq(v.classify(0.3).unwrap().labels, ["A", "B"])
+    for x in [0.29, 0.31] {
+      assert_eq(v.classify(x).unwrap().labels.length(), 1)
+    }
+    let cut = b.alpha_cut(h, 0, 0.3).unwrap()
+    guard cut is Some((_, end)) else { fail("missing closed cut") }
+    assert_eq(end, 0.3)
+    assert_eq(
+      @moonfuzzy.sample_set(b, 0, 0.3, 4).unwrap().alpha_cut(h).unwrap(),
+      Some((0.3, 0.3)),
+    )
+    let short = @moonfuzzy.variable("x", 0, 0.3, [b]).unwrap()
+    assert_eq(short.partition_gaps(4, h).unwrap().map(g => g.sample_count), [3])
+  }
+}
+
+///|
+test "opposite clipped shoulders keep both probability peaks after translation" {
+  let x = @moonfuzzy.variable("x", 0, 3, [
+    @moonfuzzy.right_shoulder("a", 0, 3).unwrap(),
+  ]).unwrap()
+  let p = @moonfuzzy.is_set("x", "a")
+  for o in [0.0, -5.0, -20.0] {
+    let y = @moonfuzzy.variable("y", o, o + 10, [
+      @moonfuzzy.left_shoulder("L", o, o + 10).unwrap(),
+      @moonfuzzy.right_shoulder("R", o, o + 10).unwrap(),
+    ]).unwrap()
+    let rules = ["L", "R"].map(s => {
+      @moonfuzzy.rule(p, @moonfuzzy.mamdani("y", s), 1).unwrap()
+    })
+    let m = @moonfuzzy.system([x], [y], rules, @moonfuzzy.min_max_connective()).unwrap()
+    // The two maximum heights are 7/9, at one and two thirds.
+    for n in [3, 31, 301] {
+      let value = m
+        .infer_mamdani_with(
+          [2],
+          n,
+          @moonfuzzy.minimum_implication(),
+          @moonfuzzy.probabilistic_aggregation(),
+          @moonfuzzy.MeanOfMaximum,
+        )
+        .unwrap()[0]
+      assert_eq(value, o + 5)
+    }
+  }
+}
+
+///|
+test "vertical side neighbors do not bias the bisector of overlapping mirror lobes" {
+  let x = @moonfuzzy.variable("x", 0, 3, [
+    @moonfuzzy.right_shoulder("a", 0, 3).unwrap(),
+  ]).unwrap()
+  let p = @moonfuzzy.is_set("x", "a")
+  let y = @moonfuzzy.variable("y", 100, 200, [
+    @moonfuzzy.trapezoid("L", 95, 110, 120, 133).unwrap(),
+    @moonfuzzy.trapezoid("R", 167, 180, 190, 205).unwrap(),
+    @moonfuzzy.triangle("a", 98, 123, 132).unwrap(),
+    @moonfuzzy.triangle("b", 168, 177, 202).unwrap(),
+    @moonfuzzy.trapezoid("c", 103, 103, 122, 132).unwrap(),
+    @moonfuzzy.trapezoid("d", 168, 178, 197, 197).unwrap(),
+  ]).unwrap()
+  let rules = []
+  for (l, r, w) in [("L", "R", 0.25), ("a", "b", 0.6), ("c", "d", 0.1)] {
+    for s in [l, r] {
+      rules.push(@moonfuzzy.rule(p, @moonfuzzy.mamdani("y", s), w).unwrap())
+    }
+  }
+  let m = @moonfuzzy.system([x], [y], rules, @moonfuzzy.min_max_connective()).unwrap()
+  for n in [5, 101] {
+    let z = m
+      .infer_mamdani_trace(
+        [1],
+        n,
+        @moonfuzzy.product_implication(),
+        @moonfuzzy.probabilistic_aggregation(),
+        @moonfuzzy.Bisector,
+      )
+      .unwrap().outputs[0]
+    assert_eq(z.crisp_value, 133.0)
+  }
+}
+
+///|
+test "products of Gaussian factors retain the squared distance identity" {
+  let y = @moonfuzzy.variable("y", 0, 100, [
+    @moonfuzzy.triangle("L", 10, 20, 30).unwrap(),
+    @moonfuzzy.triangle("R", 70, 80, 90).unwrap(),
+  ]).unwrap()
+  let p = @moonfuzzy.both(
+    @moonfuzzy.is_set("x", "a"),
+    @moonfuzzy.is_set("x", "b"),
+  )
+  let q = @moonfuzzy.is_set("x", "c")
+  for s in [6.0, 7.0, 9.0, 12.0] {
+    let x = @moonfuzzy.variable("x", 0, 10, [
+      @moonfuzzy.gaussian("a", 3, s).unwrap(),
+      @moonfuzzy.gaussian("b", 4, s).unwrap(),
+      @moonfuzzy.gaussian("c", 5, s).unwrap(),
+    ]).unwrap()
+    let m = @moonfuzzy.system(
+      [x],
+      [y],
+      [
+        @moonfuzzy.rule(p, @moonfuzzy.mamdani("y", "L"), 1).unwrap(),
+        @moonfuzzy.rule(q, @moonfuzzy.mamdani("y", "R"), 1).unwrap(),
+      ],
+      @moonfuzzy.product_probabilistic_connective(),
+    ).unwrap()
+    let h = m.activations([0]).unwrap()
+    assert_eq(h[0].weighted_grade, h[1].weighted_grade)
+    for
+      (strategy, expected) in [
+        (@moonfuzzy.MeanOfMaximum, 50.0),
+        (@moonfuzzy.Bisector, 30.0),
+      ] {
+      assert_eq(
+        m
+        .infer_mamdani_with(
+          [0],
+          11,
+          @moonfuzzy.product_implication(),
+          @moonfuzzy.maximum_aggregation(),
+          strategy,
+        )
+        .unwrap()[0],
+        expected,
+      )
+    }
+  }
+}
+
+///|
+test "a Gaussian probabilistic OR split across rules preserves equal rectangles and peaks" {
+  let x = @moonfuzzy.variable("x", -5, 5, [
+    @moonfuzzy.gaussian("a", 1, 1).unwrap(),
+    @moonfuzzy.gaussian("b", 2, 1).unwrap(),
+  ]).unwrap()
+  let a = @moonfuzzy.is_set("x", "a")
+  let b = @moonfuzzy.is_set("x", "b")
+  for (l, r) in [("L", "R"), ("R", "L")] {
+    for other in [a, b] {
+      let rules = [(@moonfuzzy.either(a, other), l), (a, r), (other, r)].map(p => {
+        @moonfuzzy.rule(p.0, @moonfuzzy.mamdani("y", p.1), 1).unwrap()
+      })
+      for box in [true, false] {
+        let shapes = if box {
+          [
+            @moonfuzzy.trapezoid("L", 1, 1, 3, 3).unwrap(),
+            @moonfuzzy.trapezoid("R", 7, 7, 9, 9).unwrap(),
+          ]
+        } else {
+          [
+            @moonfuzzy.triangle("L", 1, 2, 3).unwrap(),
+            @moonfuzzy.triangle("R", 7, 8, 9).unwrap(),
+          ]
+        }
+        let y = @moonfuzzy.variable("y", 0, 10, shapes).unwrap()
+        let m = @moonfuzzy.system(
+          [x],
+          [y],
+          rules,
+          @moonfuzzy.product_probabilistic_connective(),
+        ).unwrap()
+        for n in [2, 11, 101] {
+          assert_eq(
+            m
+            .infer_mamdani_with(
+              [0],
+              n,
+              @moonfuzzy.product_implication(),
+              @moonfuzzy.probabilistic_aggregation(),
+              @moonfuzzy.MeanOfMaximum,
+            )
+            .unwrap()[0],
+            5,
+          )
+          if box {
+            assert_eq(
+              m
+              .infer_mamdani_with(
+                [0],
+                n,
+                @moonfuzzy.product_implication(),
+                @moonfuzzy.probabilistic_aggregation(),
+                @moonfuzzy.Bisector,
+              )
+              .unwrap()[0],
+              3,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+test "a product of Gaussian complements retains its order through a common probability floor" {
+  let y = @moonfuzzy.variable("y", 0, 100, [
+    @moonfuzzy.triangle("L", 10, 20, 30).unwrap(),
+    @moonfuzzy.triangle("R", 70, 80, 90).unwrap(),
+  ]).unwrap()
+  for (n, distance) in [(7, 8.0), (9, 19.0), (12, 39.0)] {
+    let x = @moonfuzzy.variable("x", 0, 100, [
+      @moonfuzzy.gaussian("a", distance, 100).unwrap(),
+      @moonfuzzy.gaussian("b", distance + 1, 100).unwrap(),
+      @moonfuzzy.left_shoulder("mid", -1, 1).unwrap(),
+    ]).unwrap()
+    for floor in [false, true] {
+      let strength = key => {
+        let factor = @moonfuzzy.negate(@moonfuzzy.is_set("x", key))
+        let mut p = factor
+        for _ in 1..<n {
+          p = @moonfuzzy.both(p, factor)
+        }
+        if floor {
+          @moonfuzzy.either(p, @moonfuzzy.is_set("x", "mid"))
+        } else {
+          p
+        }
+      }
+      let m = @moonfuzzy.system(
+        [x],
+        [y],
+        [
+          @moonfuzzy.rule(strength("a"), @moonfuzzy.mamdani("y", "L"), 1).unwrap(),
+          @moonfuzzy.rule(strength("b"), @moonfuzzy.mamdani("y", "R"), 1).unwrap(),
+        ],
+        @moonfuzzy.product_probabilistic_connective(),
+      ).unwrap()
+      for samples in [2, 101] {
+        let im = @moonfuzzy.product_implication()
+        let ag = @moonfuzzy.maximum_aggregation()
+        assert_eq(
+          m
+          .infer_mamdani_with([0], samples, im, ag, @moonfuzzy.MeanOfMaximum)
+          .unwrap()[0],
+          80,
+        )
+        let bis = m
+          .infer_mamdani_with([0], samples, im, ag, @moonfuzzy.Bisector)
+          .unwrap()[0]
+        assert_true(bis >= 70 && bis <= 80)
+      }
+    }
+  }
+}
+
+///|
+test "reflecting clipped nonlinear peaks keeps their center without hiding a weight change" {
+  let x = @moonfuzzy.variable("x", 0, 1, [
+    @moonfuzzy.singleton("on", 1).unwrap(),
+  ]).unwrap()
+  let p = @moonfuzzy.is_set("x", "on")
+  for (c, s) in [(20.0, 13.0), (11.3, 3.2)] {
+    let y = @moonfuzzy.variable("y", 0, 100, [
+      @moonfuzzy.gaussian("L", c, s).unwrap(),
+      @moonfuzzy.gaussian("R", 100 - c, s).unwrap(),
+    ]).unwrap()
+    for w in [0.69, 0.7, 0.71] {
+      let m = @moonfuzzy.system(
+        [x],
+        [y],
+        [
+          @moonfuzzy.rule(p, @moonfuzzy.mamdani("y", "L"), 0.7).unwrap(),
+          @moonfuzzy.rule(p, @moonfuzzy.mamdani("y", "R"), w).unwrap(),
+        ],
+        @moonfuzzy.product_probabilistic_connective(),
+      ).unwrap()
+      for n in [2, 101, 102, 1001] {
+        let q = m
+          .infer_mamdani_with(
+            [1],
+            n,
+            @moonfuzzy.minimum_implication(),
+            @moonfuzzy.probabilistic_aggregation(),
+            @moonfuzzy.MeanOfMaximum,
+          )
+          .unwrap()[0]
+        if w == 0.7 {
+          assert_true((q - 50).abs() < 1.0e-9)
+        } else {
+          assert_true((q - 50) * (w - 0.7) > 0)
+        }
+      }
+    }
+  }
+}
+
+///|
+test "translated smooth landmarks and reciprocal slopes preserve reflected maxima" {
+  let x = @moonfuzzy.variable("x", 0, 1, [
+    @moonfuzzy.singleton("on", 1).unwrap(),
+  ]).unwrap()
+  let p = @moonfuzzy.is_set("x", "on")
+  // Integer ticks define the reflection independently of the model.
+  // Include half-height cuts where the crossing coincides with a center.
+  for i in [4, 31, 51, 140, 191, 199] {
+    let l = i * 367 % 339 - 171
+    let c = 13 + i * 619 % 370
+    let lo = l.to_double() / 10.0
+    let hi = (1000 + l).to_double() / 10.0
+    let a = (l + c).to_double() / 10.0
+    let b = (l + 1000 - c).to_double() / 10.0
+    let mid = (500 + l).to_double() / 10.0
+    let s = (20 + i * 47 % 220).to_double() / 10.0
+    let w = (10 + i * 13 % 89).to_double() / 100.0
+    for
+      (ls, rs) in [
+        (
+          @moonfuzzy.gaussian("l", a, s).unwrap(),
+          @moonfuzzy.gaussian("r", b, s).unwrap(),
+        ),
+        (
+          @moonfuzzy.sigmoid("l", -1 / s, a).unwrap(),
+          @moonfuzzy.sigmoid("r", 1 / s, b).unwrap(),
+        ),
+      ] {
+      let y = @moonfuzzy.variable("y", lo, hi, [ls, rs]).unwrap()
+      let sys = @moonfuzzy.system(
+        [x],
+        [y],
+        [
+          @moonfuzzy.rule(p, @moonfuzzy.mamdani("y", "l"), w).unwrap(),
+          @moonfuzzy.rule(p, @moonfuzzy.mamdani("y", "r"), w).unwrap(),
+        ],
+        @moonfuzzy.min_max_connective(),
+      ).unwrap()
+      for n in [2, 7, 33, 64] {
+        for
+          imp in [
+            @moonfuzzy.minimum_implication(),
+            @moonfuzzy.product_implication(),
+          ] {
+          let mom = sys
+            .infer_mamdani_with(
+              [1],
+              n,
+              imp,
+              @moonfuzzy.probabilistic_aggregation(),
+              @moonfuzzy.MeanOfMaximum,
+            )
+            .unwrap()[0]
+          assert_true((mom - mid).abs() < 1.0e-8)
+        }
+      }
+    }
+  }
+}
+
+///|
+test "Gaussian factors spanning a rule and its domain-limited consequent rank as one product" {
+  // At 3, the left peak has squared distances 3²+4² and the right
+  // peak has 5²+0². The common width makes their exponents equal.
+  let x = @moonfuzzy.variable("x", 0, 10, [
+    @moonfuzzy.gaussian("a", 0, 5).unwrap(),
+    @moonfuzzy.gaussian("b", -2, 5).unwrap(),
+  ]).unwrap()
+  let y = @moonfuzzy.variable("y", 0, 10, [
+    @moonfuzzy.gaussian("L", -4, 5).unwrap(),
+    @moonfuzzy.gaussian("R", 10, 5).unwrap(),
+  ]).unwrap()
+  for
+    (w, expected) in [
+      (0.49999999999999, 0.0),
+      (0.5, 5.0),
+      (0.50000000000001, 10.0),
+    ] {
+    for
+      op in [
+        @moonfuzzy.min_max_connective(),
+        @moonfuzzy.product_probabilistic_connective(),
+      ] {
+      let sys = @moonfuzzy.system(
+        [x],
+        [y],
+        [
+          @moonfuzzy.rule(
+            @moonfuzzy.is_set("x", "a"),
+            @moonfuzzy.mamdani("y", "L"),
+            0.5,
+          ).unwrap(),
+          @moonfuzzy.rule(
+            @moonfuzzy.is_set("x", "b"),
+            @moonfuzzy.mamdani("y", "R"),
+            w,
+          ).unwrap(),
+        ],
+        op,
+      ).unwrap()
+      for n in [2, 8, 101] {
+        let t = sys
+          .infer_mamdani_trace(
+            [3],
+            n,
+            @moonfuzzy.product_implication(),
+            @moonfuzzy.maximum_aggregation(),
+            @moonfuzzy.MeanOfMaximum,
+          )
+          .unwrap()
+        assert_eq(t.outputs[0].crisp_value, expected)
+      }
+    }
+  }
+}

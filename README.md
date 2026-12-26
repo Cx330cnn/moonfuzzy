@@ -2,6 +2,10 @@
 
 MoonFuzzy 是面向 MoonBit 的模糊推理库原型：把连续数值、语言变量、隶属集合与 IF–THEN 规则组合起来，计算 Mamdani 或 Sugeno 输出。它处理的是模糊逻辑控制，不是 fuzzy string matching（文本模糊搜索）。
 
+> **0.1.10 · 修正采样、并列判定与覆盖统计**：对重叠的镜像后件，二分与选峰比较保留原始网格分数和截断坐标。计算二分面积时，垂直边按两侧极限处理，显示跳变的辅助点不额外分割积分区间。修正 Gaussian 和 Sigmoid 的等距判定、非线性截顶后件的镜像选峰、高斯补集连乘的强度排序、跨前后件的等价高斯乘积和概率或拆分规则的并列比较、概率或与覆盖均值的临界舍入，以及一阶 Sugeno 中相反乘积抵消时的精度损失。
+>
+> 这些修正不将相近值一概视为相等。混合高斯乘积与概率和的比较最多展开 32 个不同指数项，超过限制时回到逐步计算；不保证任意实数表达式都能精确化简。
+
 > **0.1.9 · 修正面积二分、并列峰与边界采样**：在三角形斜边上叠加常数底座时，概率和仍是直线。`Bisector` 按直线端点比较面积，保留多层底座的舍入余量，不因加密网格跳到空隙另一侧。两条同时变化的斜边形成的非线性概率和仍按采样折线近似。
 >
 > 同时修正了等价规则拆分后并列峰偏向一侧、截顶斜边在相接处被误计为平台、规则覆盖阈值漏判和均匀网格错过中心单点等问题。对易引发输出跳变的线性斜边和规则组合，内部用 MoonBit 标准库的 `BigInt` 辅助比较分数；公开值仍为 `Double`。能按短十进制分数原样转回同一 `Double` 的常用坐标、权重与直接线性等级，按同一分数尺度处理；不以固定容差把不同权重当成并列。`alpha_cut` 先求解析边界再裁剪，饱和尾部同一个舍入等级不代表存在整段真实平台。长乘积有额外计算上限，非线性形状、极端数值及采样误差仍受浮点和分辨率限制。
@@ -18,7 +22,7 @@ MoonFuzzy 是面向 MoonBit 的模糊推理库原型：把连续数值、语言�
 
 > **0.1.2 · Mamdani 采样修复**：当规则已激活时，推理器会在基础网格上补入后件的关键点。对于输出域 `[0,10]` 内完全激活的三角形 `(0,5,10)`，即使 `resolution=2`，质心也是 `5`。0.1.1 在这个例子中会误报 `NoFiredRule`。
 
-[Release](https://github.com/Cx330cnn/moonfuzzy/releases/tag/0.1.9) · [MoonCakes 中文文档](https://mooncakes.io/docs/Cx330cnn/moonfuzzy) · [CI](https://github.com/Cx330cnn/moonfuzzy/actions/workflows/moonbit.yml)
+[Release](https://github.com/Cx330cnn/moonfuzzy/releases/tag/0.1.10) · [MoonCakes 中文文档](https://mooncakes.io/docs/Cx330cnn/moonfuzzy) · [CI](https://github.com/Cx330cnn/moonfuzzy/actions/workflows/moonbit.yml)
 
 ## 适用场景与用户
 
@@ -69,19 +73,19 @@ moon test --target wasm --deny-warn
 moon run --target wasm cmd/main
 ```
 
-示例构造一个温度到风扇命令的 Sugeno 控制器；输入 `5.0` 时，两条规则等强激活，输出 `50`。示例源代码位于 [`cmd/main/main.mbt`](cmd/main/main.mbt)。当前源码 213 项测试（38 项白盒、175 项公开入口黑盒）覆盖形状边界与不变量、参数错误、模型引用、Mamdani/Sugeno 独立数值预期、批量等价、规则覆盖/trace、分类、alpha-cut、采样工具、非有限数值与数组快照。将上述命令中的 `wasm` 替换为 `wasm-gc` 或 `js` 可复验其它受测目标。
+示例构造一个温度到风扇命令的 Sugeno 控制器；输入 `5.0` 时，两条规则等强激活，输出 `50`。示例源代码位于 [`cmd/main/main.mbt`](cmd/main/main.mbt)。当前源码 226 项测试（38 项白盒、188 项公开入口黑盒）覆盖形状边界与不变量、参数错误、模型引用、Mamdani/Sugeno 独立数值预期、批量等价、规则覆盖/trace、分类、alpha-cut、采样工具、非有限数值与数组快照。将上述命令中的 `wasm` 替换为 `wasm-gc` 或 `js` 可复验其它受测目标。
 
 ## 下游接入
 
 **使用本地源码**：先在独立目录运行 `moon new fuzzy-consumer`，使用下方同一模块依赖和包导入，在消费者根目录创建 `moon.work`，内容为 `members = [".", "../MoonFuzzy",]`（相对路径按实际位置调整）。工作区用本地模块覆盖同名注册表模块；用下面的示例和命令检查、构建并运行。如需验证注册表安装，请使用没有工作区覆盖的新目录。
 
-**从 MoonCakes 安装 0.1.9**：不创建上述 `moon.work`。
+**从 MoonCakes 安装 0.1.10**：不创建上述 `moon.work`。
 
-创建独立目录，运行 `moon new fuzzy-consumer` 并进入该目录，再运行 `moon add Cx330cnn/moonfuzzy@0.1.9`。模块名为 `Cx330cnn/moonfuzzy`，版本固定为 `0.1.9`。也可在消费者的 `moon.mod` 中固定依赖：
+创建独立目录，运行 `moon new fuzzy-consumer` 并进入该目录，再运行 `moon add Cx330cnn/moonfuzzy@0.1.10`。模块名为 `Cx330cnn/moonfuzzy`，版本固定为 `0.1.10`。也可在消费者的 `moon.mod` 中固定依赖：
 
 ```moonbit
 import {
-  "Cx330cnn/moonfuzzy@0.1.9"
+  "Cx330cnn/moonfuzzy@0.1.10"
 }
 ```
 
