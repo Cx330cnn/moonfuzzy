@@ -581,7 +581,7 @@ priv struct OutputTerm {
   firing : Double
   firing_loss : Double
   plateau : (Double, Double)?
-  top : (Double, Double)?
+  top : PeakSpan?
   omit : Bool
   grades : Array[Double]
 }
@@ -616,7 +616,10 @@ fn OutputTerm::linear_side(
   hi : Double,
   implication : Implication,
 ) -> Bool {
-  if implication is MinimumImplication && self.firing < 1.0 {
+  if implication is MinimumImplication &&
+    self.plateau is Some((a, b)) &&
+    hi > a &&
+    lo < b {
     return false
   }
   match self.set.shape {
@@ -624,6 +627,80 @@ fn OutputTerm::linear_side(
     Trapezoid(a, b, c, d) => (lo >= a && hi <= b) || (lo >= c && hi <= d)
     LeftShoulder(a, b) | RightShoulder(a, b) => lo >= a && hi <= b
     _ => false
+  }
+}
+
+///|
+// A cut is at zero + h*(top-zero). Retain this representation for area
+// comparisons: translating a shape can round its two cuts differently.
+priv struct MassKnot {
+  skip : Bool
+  jump : Bool
+  cut : (Double, Double, Double)?
+}
+
+///|
+// Equal samples on overlapping ramps must not give the first rule control
+// of the integration path. Prefer the less clipped, wider side, then a
+// stable key. Identical terms have interchangeable geometry.
+fn OutputTerm::prefer(self : OutputTerm, other : OutputTerm) -> Bool {
+  if self.firing != other.firing {
+    return self.firing > other.firing
+  }
+  let a = polygon_width(self.set.shape)
+  let b = polygon_width(other.set.shape)
+  if a != b {
+    a > b
+  } else {
+    self.set.name < other.set.name
+  }
+}
+
+///|
+fn polygon_width(shape : MembershipShape) -> Double {
+  match shape {
+    Triangle(a, _, d) | Trapezoid(a, _, _, d) => d - a
+    _ => 0.0
+  }
+}
+
+///|
+// The exterior neighbor records the one-sided limit of a discontinuity.
+// Do not count the gap of one representable number as a sloping segment.
+// A singleton, unlike a vertical polygon side, has no interior support.
+fn OutputTerm::vertical(self : OutputTerm, x : Double, rising : Bool) -> Bool {
+  match self.set.shape {
+    Triangle(a, b, d) =>
+      if rising {
+        x == a && a == b
+      } else {
+        x == d && b == d
+      }
+    Trapezoid(a, b, c, d) =>
+      if rising {
+        x == a && a == b
+      } else {
+        x == d && c == d
+      }
+    _ => false
+  }
+}
+
+///|
+fn OutputTerm::cut_at(
+  self : OutputTerm,
+  x : Double,
+) -> (Double, Double, Double)? {
+  guard self.plateau is Some((lo, hi)) else { return None }
+  let h = self.firing
+  match self.set.shape {
+    Triangle(a, b, _) | Trapezoid(a, b, _, _) | RightShoulder(a, b) if x == lo &&
+      a < x &&
+      x < b => Some((a, b, h))
+    Triangle(_, c, d) | Trapezoid(_, _, c, d) | LeftShoulder(c, d) if x == hi &&
+      c < x &&
+      x < d => Some((d, c, h))
+    _ => None
   }
 }
 
@@ -747,15 +824,21 @@ fn System::mamdani_evaluate(
               output.minimum,
               output.maximum,
             )
+            // A clipped ramp changes slope at its alpha cut, not at the
+            // nearest uniform sample. Keep the two boundaries explicit.
+            if defuzzification is Bisector && plateau is Some((left, right)) {
+              base_axis.push(left)
+              base_axis.push(right)
+            }
             if defuzzification is MeanOfMaximum {
               let peak = consequent_peak(
                 set, output, firing, firing_loss, implication, plateau, unit,
               )
               if peak.height > 0.0 {
-                top = Some((peak.lo, peak.hi))
+                top = Some(peak.span)
                 peaks.push(peak)
-                base_axis.push(peak.lo)
-                base_axis.push(peak.hi)
+                base_axis.push(peak.span.lo)
+                base_axis.push(peak.span.hi)
               }
             }
           }
@@ -801,23 +884,38 @@ fn System::mamdani_evaluate(
     // order: one rounding bit can otherwise pick a different winning peak.
     let column = Array()
     let losses = Array()
+    let shortfalls = Array()
     let owners = Array()
     for point in 0..<axis.length() {
       let x = axis[point]
       let mut grade = 0.0
-      let mut single_loss = -1.0 / 0.0
-      let mut lo = output.minimum
-      let mut hi = output.maximum
+      let mut common = span_of(output.minimum, output.maximum)
       column.clear()
       losses.clear()
+      shortfalls.clear()
       let mut owner = -1
+      let mut owner_rank = 0.0
       for index, term in terms {
         let implied = term.implied(x, implication, unit)
         if defuzzification is Bisector && implied > 0.0 {
           if aggregation is ProbabilisticAggregation && owner != -1 {
             owner = -2
-          } else if implied > grade {
-            owner = index
+          } else {
+            // Rank on the same unrounded ramp for both rules. Snapping
+            // only the weaker term at its cut can otherwise lift it one
+            // bit above a stronger term on that very same side.
+            let rank = if implication is MinimumImplication &&
+              implied == term.firing {
+              clipped_height(term.firing, term.set.membership(x), unit)
+            } else {
+              implied
+            }
+            if owner < 0 ||
+              rank > owner_rank ||
+              (rank == owner_rank && term.prefer(terms[owner])) {
+              owner = index
+              owner_rank = rank
+            }
           }
         }
         if retain_trace {
@@ -831,27 +929,30 @@ fn System::mamdani_evaluate(
               if sampled_union {
                 // A common top maximizes all positive factors at once.
                 // An empty intersection signals a potential interior peak.
-                if term.top is Some((a, b)) {
-                  lo = or_max(lo, a)
-                  hi = and_min(hi, b)
+                if term.top is Some(span) {
+                  common = common.intersection(span)
                 } else {
-                  lo = output.maximum
-                  hi = output.minimum
+                  common = span_of(output.maximum, output.minimum)
                 }
-                if implied == term.firing {
+                let single_loss = if implied == term.firing {
                   let shape_loss = if implication is ProductImplication ||
                     implied == 1.0 {
                     term.set.log_complement(x)
                   } else {
                     -1.0 / 0.0
                   }
-                  single_loss = implied_loss(
-                    term.firing_loss,
-                    shape_loss,
-                    implication,
-                  )
+                  implied_loss(term.firing_loss, shape_loss, implication)
+                } else if implication is ProductImplication {
+                  term.firing_loss
                 } else {
-                  single_loss = -1.0 / 0.0
+                  -1.0 / 0.0
+                }
+                if implied < 1.0 && !single_loss.is_inf() {
+                  // Relative correction to the complement (1-g):
+                  // a rounded-up contribution g actually loses g*exp(loss).
+                  shortfalls.push(
+                    @math.ln(implied) + single_loss - @math.ln_1p(-implied),
+                  )
                 }
                 losses.push(
                   if implied == 1.0 {
@@ -872,20 +973,7 @@ fn System::mamdani_evaluate(
           grade = or_probabilistic(grade, g)
         }
         if sampled_union {
-          let mut log_loss = 0.0
-          if grade == 1.0 {
-            if losses.length() > 2 {
-              losses.sort()
-            }
-            for loss in losses {
-              log_loss = log_loss + loss
-            }
-          } else if losses.length() == 1 {
-            log_loss = single_loss
-          } else {
-            log_loss = -1.0 / 0.0
-          }
-          samples.push(UnionSample::{ log_loss, lo, hi, })
+          samples.push(union_sample(column, losses, shortfalls, common))
         }
       }
       aggregate_grades[point] = grade
@@ -893,23 +981,37 @@ fn System::mamdani_evaluate(
         owners.push(owner)
       }
     }
-    let redundant = Array()
+    let mass_knots = Array()
     if defuzzification is Bisector {
       for i in 0..<axis.length() {
         let t = owners[i]
-        redundant.push(
-          t >= 0 &&
+        let interior = t >= 0 &&
           i > 0 &&
           i + 1 < axis.length() &&
           (owners[i - 1] == t || owners[i - 1] == -1) &&
-          (owners[i + 1] == t || owners[i + 1] == -1) &&
-          terms[t].linear_side(axis[i - 1], axis[i + 1], implication),
-        )
+          (owners[i + 1] == t || owners[i + 1] == -1)
+        let skip = interior &&
+          terms[t].linear_side(axis[i - 1], axis[i + 1], implication)
+        let cut = if interior && !tiny {
+          terms[t].cut_at(axis[i])
+        } else {
+          None
+        }
+        let jump = i > 0 &&
+          (
+            (owners[i - 1] == -1 && t >= 0 && terms[t].vertical(axis[i], true)) ||
+            (
+              t == -1 &&
+              owners[i - 1] >= 0 &&
+              terms[owners[i - 1]].vertical(axis[i - 1], false)
+            )
+          )
+        mass_knots.push(MassKnot::{ skip, jump, cut, })
       }
     }
     let crisp_value = match
       controller_value(
-        axis, aggregate_grades, defuzzification, peaks, samples, redundant,
+        axis, aggregate_grades, defuzzification, peaks, samples, mass_knots,
       ) {
       Err(ZeroArea) => return Err(NoMembershipArea)
       Err(GradeOutOfRange) => return Err(ValueOutsideUnitInterval)
@@ -1042,7 +1144,18 @@ fn maximum_interval(
   implication : Implication,
   strategy : Defuzzification,
 ) -> (Double, Double)? {
-  if strategy is MeanOfMaximum && firing > 0.0 {
+  let linear = match set.shape {
+    Triangle(_, _, _)
+    | Trapezoid(_, _, _, _)
+    | LeftShoulder(_, _)
+    | RightShoulder(_, _) => true
+    _ => false
+  }
+  let linear_cut = strategy is Bisector &&
+    implication is MinimumImplication &&
+    firing < 1.0 &&
+    linear
+  if (strategy is MeanOfMaximum || linear_cut) && firing > 0.0 {
     let level = if implication is MinimumImplication { firing } else { 1.0 }
     match set.alpha_cut(level, output.minimum, output.maximum) {
       Ok(interval) => interval
@@ -1054,14 +1167,91 @@ fn maximum_interval(
 }
 
 ///|
+// Closed maximum interval. Keep the small remainders of both endpoints:
+// translating a narrow nonzero plateau can round both to the same Double.
+priv struct PeakSpan {
+  lo : Double
+  hi : Double
+  left : Double
+  right : Double
+}
+
+///|
+fn span_of(lo : Double, hi : Double) -> PeakSpan {
+  { lo, hi, left: 0.0, right: 0.0, }
+}
+
+///|
+fn PeakSpan::intersection(self : PeakSpan, p : PeakSpan) -> PeakSpan {
+  let left = if self.lo == p.lo {
+    or_max(self.left, p.left)
+  } else if self.lo > p.lo {
+    self.left
+  } else {
+    p.left
+  }
+  let right = if self.hi == p.hi {
+    and_min(self.right, p.right)
+  } else if self.hi < p.hi {
+    self.right
+  } else {
+    p.right
+  }
+  { lo: or_max(self.lo, p.lo), hi: and_min(self.hi, p.hi), left, right, }
+}
+
+///|
+// The coordinates themselves stay on the public trace axis. Reconstruct
+// just the displacement from the natural top, clipping its residual too.
+fn peak_span(
+  set : FuzzySet,
+  output : LinguisticVariable,
+  h : Double,
+  loss : Double,
+  lo : Double,
+  hi : Double,
+) -> PeakSpan {
+  if h < 0.5 || (h == 1.0 && loss.is_inf()) {
+    return span_of(lo, hi)
+  }
+  let delta = if h == 1.0 { @math.exp(loss) } else { 1.0 - h }
+  let (left, right) = match set.shape {
+    Triangle(a, b, d) => (b - lo - (b - a) * delta, b - hi + (d - b) * delta)
+    Trapezoid(a, b, c, d) =>
+      (b - lo - (b - a) * delta, c - hi + (d - c) * delta)
+    LeftShoulder(a, b) => (0.0, a - hi + (b - a) * delta)
+    RightShoulder(a, b) => (b - lo - (b - a) * delta, 0.0)
+    Gaussian(center, spread) => {
+      let radius = if h == 1.0 {
+        spread * (@math.exp(0.5 * loss) * 1.4142135623730951)
+      } else {
+        spread * @math.pow(-2.0 * @math.ln(h), 0.5)
+      }
+      (center - lo - radius, center - hi + radius)
+    }
+    _ => (0.0, 0.0)
+  }
+  let left = if !finite(left) || (lo == output.minimum && left < 0.0) {
+    0.0
+  } else {
+    left
+  }
+  let right = if !finite(right) || (hi == output.maximum && right > 0.0) {
+    0.0
+  } else {
+    right
+  }
+  { lo, hi, left, right, }
+}
+
+///|
 // The seven built-in shapes are unimodal. A rule maximizes on its clipped
 // plateau, its natural top, or the domain endpoint nearest that top. Adjacent
 // equally rounded samples alone cannot prove an interval is flat.
 priv struct PeakRegion {
   height : Double
   log_loss : Double
-  lo : Double
-  hi : Double
+  span : PeakSpan
 }
 
 ///|
@@ -1142,7 +1332,12 @@ fn consequent_peak(
   // An attained height has zero deficit, i.e. log(0) = -infinity.
   let exact = -1.0 / 0.0
   if cut is Some((lo, hi)) {
-    return { height: firing, log_loss: @math.ln(firing) + firing_loss, lo, hi, }
+    let span = if implication is MinimumImplication && unit == 1.0 {
+      peak_span(set, output, firing, firing_loss, lo, hi)
+    } else {
+      span_of(lo, hi)
+    }
+    return { height: firing, log_loss: @math.ln(firing) + firing_loss, span, }
   }
   let x = match set.shape {
     Sigmoid(slope, _) =>
@@ -1175,30 +1370,43 @@ fn consequent_peak(
   } else {
     exact
   }
-  { height, log_loss, lo: x, hi: x, }
+  { height, log_loss, span: span_of(x, x), }
 }
 
 ///|
 // Measure the union of the winning closed intervals, not the sum of their
 // lengths. If they are all points, each distinct coordinate has one vote.
-fn region_mean(regions : Array[(Double, Double)]) -> Double {
-  regions.sort_by((a, b) => a.0.compare(b.0))
+fn region_mean(regions : Array[PeakSpan]) -> Double {
+  regions.sort_by((a, b) => {
+    if a.lo == b.lo {
+      a.left.compare(b.left)
+    } else {
+      a.lo.compare(b.lo)
+    }
+  })
   let mut points = (0.0, 0.0)
   let mut span = 0.0
   let mut mean = 0.0
   let mut count = 0
   let mut i = 0
   while i < regions.length() {
-    let (start, end) = regions[i]
-    let mut last = end
+    let first = regions[i]
+    let start = first.lo
+    let mut last = first
     i = i + 1
-    while i < regions.length() && regions[i].0 <= last {
-      last = or_max(last, regions[i].1)
+    while i < regions.length() {
+      let next = regions[i]
+      if next.lo > last.hi || (next.lo == last.hi && next.left > last.right) {
+        break
+      }
+      if next.hi > last.hi || (next.hi == last.hi && next.right > last.right) {
+        last = next
+      }
       i = i + 1
     }
-    let width = last - start
+    let width = last.hi - start + (last.right - first.left)
     if width > 0.0 {
-      let mid = start + 0.5 * width
+      let mid = start + (first.left + 0.5 * width)
       if span == 0.0 {
         mean = mid
       } else {
@@ -1221,9 +1429,83 @@ fn region_mean(regions : Array[(Double, Double)]) -> Double {
 ///|
 // A sampled probability union may have no common top (lo > hi).
 priv struct UnionSample {
+  height : Double
+  residue : Double
   log_loss : Double
-  lo : Double
-  hi : Double
+  span : PeakSpan
+}
+
+///|
+// S(u,g) = u*(1-g)+g. Keep the low bits of the product and sum for
+// ranking only: rounding a column to Double can merge two distant peaks.
+// The public trace still uses the ordinary probability-union reduction.
+fn union_sample(
+  column : Array[Double],
+  losses : Array[Double],
+  shortfalls : Array[Double],
+  span : PeakSpan,
+) -> UnionSample {
+  let mut parts = Array()
+  let mut next = Array()
+  for g in column {
+    next.clear()
+    balance_add(next, g)
+    for p in parts {
+      balance_add(next, p)
+      balance_product(next, -p, g)
+    }
+    let tmp = parts
+    parts = next
+    next = tmp
+  }
+  if losses.length() > 2 {
+    losses.sort()
+  }
+  let mut complement = 0.0
+  for loss in losses {
+    complement = complement + loss
+  }
+  let mut log_loss = -1.0 / 0.0
+  if column.contains(1.0) {
+    // At least one contribution rounded to one. Only log complements
+    // distinguish a true unit value from a saturated sigmoid tail.
+    log_loss = complement
+  } else if !shortfalls.is_empty() {
+    // Sum the small relative deficits in a canonical order. Multiplying
+    // by the other complements transports each loss through the union.
+    shortfalls.sort()
+    for loss in shortfalls {
+      log_loss = loss + @math.ln_1p(@math.exp(log_loss - loss))
+    }
+    log_loss = log_loss + complement
+  }
+  if !log_loss.is_inf() {
+    balance_add(parts, -@math.exp(log_loss))
+  }
+  let mut height = 0.0
+  for p in parts {
+    height = height + p
+  }
+  balance_add(parts, -height)
+  let mut residue = 0.0
+  for p in parts {
+    residue = residue + p
+  }
+  if height == 1.0 && residue == 0.0 {
+    log_loss = complement
+  }
+  { height, residue, log_loss, span, }
+}
+
+///|
+fn UnionSample::compare_peak(self : UnionSample, other : UnionSample) -> Int32 {
+  if self.height != other.height {
+    self.height.compare(other.height)
+  } else if self.residue != other.residue {
+    self.residue.compare(other.residue)
+  } else {
+    other.log_loss.compare(self.log_loss)
+  }
 }
 
 ///|
@@ -1233,10 +1515,10 @@ fn controller_value(
   strategy : Defuzzification,
   peaks : Array[PeakRegion],
   samples : Array[UnionSample],
-  redundant : Array[Bool],
+  mass_knots : Array[MassKnot],
 ) -> Result[Double, SampleError] {
   if !(strategy is MeanOfMaximum) {
-    return sampled_value(axis, grades, strategy, redundant)
+    return sampled_value(axis, grades, strategy, mass_knots)
   }
   let regions = Array()
   let mut peak = 0.0
@@ -1251,22 +1533,22 @@ fn controller_value(
         regions.clear()
       }
       if p.height == peak && p.log_loss == best_log_loss {
-        regions.push((p.lo, p.hi))
+        regions.push(p.span)
       }
     }
   } else {
     // Overlapping non-unit probability terms can peak between rule tops.
+    let mut best = samples[0]
     for i in 0..<grades.length() {
       let g = grades[i]
       if !finite(g) || g < 0.0 || g > 1.0 {
         return Err(GradeOutOfRange)
       }
-      let tail = samples[i].log_loss
-      if g > peak || (g == peak && tail < best_log_loss) {
-        peak = g
-        best_log_loss = tail
+      if samples[i].compare_peak(best) > 0 {
+        best = samples[i]
       }
     }
+    peak = best.height
     if peak == 0.0 {
       return Err(ZeroArea)
     }
@@ -1274,14 +1556,18 @@ fn controller_value(
     // sample rounded to the same height must not stretch it into a plateau.
     // Each left endpoint is already an axis knot; include it just once.
     for i, sample in samples {
-      if grades[i] == peak && sample.log_loss == best_log_loss {
-        if sample.lo > sample.hi {
+      if sample.compare_peak(best) == 0 {
+        if sample.span.lo > sample.span.hi ||
+          (
+            sample.span.lo == sample.span.hi &&
+            sample.span.left > sample.span.right
+          ) {
           // Competing non-coincident tops: use the sampled curve below.
           regions.clear()
           break
         }
-        if axis[i] == sample.lo {
-          regions.push((sample.lo, sample.hi))
+        if axis[i] == sample.span.lo {
+          regions.push(sample.span)
         }
       }
     }
@@ -1290,14 +1576,12 @@ fn controller_value(
     }
     let mut i = 0
     while i < grades.length() {
-      if grades[i] == peak && samples[i].log_loss == best_log_loss {
+      if samples[i].compare_peak(best) == 0 {
         let start = axis[i]
-        while i + 1 < grades.length() &&
-              grades[i + 1] == peak &&
-              samples[i + 1].log_loss == best_log_loss {
+        while i + 1 < grades.length() && samples[i + 1].compare_peak(best) == 0 {
           i = i + 1
         }
-        regions.push((start, axis[i]))
+        regions.push(span_of(start, axis[i]))
       }
       i = i + 1
     }
@@ -1860,7 +2144,7 @@ fn sampled_value(
   axis : Array[Double],
   grades : Array[Double],
   strategy : Defuzzification,
-  redundant : Array[Bool],
+  mass_knots : Array[MassKnot],
 ) -> Result[Double, SampleError] {
   match validate_samples(axis, grades) {
     Err(error) => return Err(error)
@@ -1909,7 +2193,7 @@ fn sampled_value(
       Ok((sum.0 + sum.1) / count.to_double() * extent)
     }
     Bisector =>
-      area_bisector(axis, grades, first, last, maximum, extent, redundant)
+      area_bisector(axis, grades, first, last, maximum, extent, mass_knots)
     SampledCentroid => {
       // A positive common height factor does not change either abscissa.
       let grades = if maximum < 1.0e-100 {
@@ -1992,7 +2276,7 @@ fn area_bisector(
   last : Int32,
   maximum : Double,
   extent : Double,
-  redundant : Array[Bool],
+  mass_knots : Array[MassKnot],
 ) -> Result[Double, SampleError] {
   // Scaling by 2^600 keeps the product of two lifted subnormals normal.
   // The upper thresholds still leave room for split products.
@@ -2012,7 +2296,11 @@ fn area_bisector(
     let factor = if pass == 0 { -sy } else { 2.0 * sy }
     let mut start = first
     for end in (first + 1)..<(last + 1) {
-      if end < last && !redundant.is_empty() && redundant[end] {
+      if !mass_knots.is_empty() && mass_knots[end].jump {
+        start = end
+        continue
+      }
+      if end < last && !mass_knots.is_empty() && mass_knots[end].skip {
         continue
       }
       let previous = if parts.is_empty() {
@@ -2030,6 +2318,23 @@ fn area_bisector(
       balance_product(parts, width, b)
       balance_product(parts, tail, a)
       balance_product(parts, tail, b)
+      if !mass_knots.is_empty() {
+        for boundary in 0..<2 {
+          let k = if boundary == 0 { start } else { end }
+          if mass_knots[k].cut is Some((zero, top, h)) {
+            let delta = Array()
+            balance_add(delta, zero * sx)
+            balance_add(delta, -axis[k] * sx)
+            balance_product(delta, top * sx, h)
+            balance_product(delta, -zero * sx, h)
+            for part in delta {
+              let shift = if k == start { -part } else { part }
+              balance_product(parts, shift, a)
+              balance_product(parts, shift, b)
+            }
+          }
+        }
+      }
       if pass == 1 {
         if parts.is_empty() {
           return Ok(axis[end])

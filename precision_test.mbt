@@ -249,3 +249,237 @@ test "bisector rescales both dimensions of a subnormal rectangle" {
     tiny,
   )
 }
+
+///|
+test "bisector balances clipped ramps like their equivalent trapezoids" {
+  let x = @moonfuzzy.variable("x", 0.0, 100.0, [
+    @moonfuzzy.right_shoulder("full", 0.0, 1.0).unwrap(),
+  ]).unwrap()
+  let on = @moonfuzzy.is_set("x", "full")
+  let inf = @moonfuzzy.min_max_connective()
+  let prod = @moonfuzzy.product_implication()
+  let clip = @moonfuzzy.minimum_implication()
+  let mx = @moonfuzzy.maximum_aggregation()
+  let pr = @moonfuzzy.probabilistic_aggregation()
+  let l = @moonfuzzy.mamdani("y", "L")
+  let r = @moonfuzzy.mamdani("y", "R")
+  let y = @moonfuzzy.variable("y", 0.0, 100.0, [
+    @moonfuzzy.triangle("L", 0.0, 3.0, 6.0).unwrap(),
+    @moonfuzzy.triangle("R", 94.0, 95.0, 100.0).unwrap(),
+  ]).unwrap()
+  let z = @moonfuzzy.variable("y", 0.0, 100.0, [
+    @moonfuzzy.trapezoid("L", 0.0, 1.5, 4.5, 6.0).unwrap(),
+    @moonfuzzy.trapezoid("R", 94.0, 94.5, 97.5, 100.0).unwrap(),
+  ]).unwrap()
+  let rules = [
+    @moonfuzzy.rule(on, l, 0.5).unwrap(),
+    @moonfuzzy.rule(on, r, 0.5).unwrap(),
+  ]
+  let a = @moonfuzzy.system([x], [y], rules, inf).unwrap()
+  let b = @moonfuzzy.system([x], [z], rules, inf).unwrap()
+  for n in [201, 401, 801, 1601, 2, 11] {
+    for agg in [mx, pr] {
+      let t = a
+        .infer_mamdani_trace([1.0], n, clip, agg, @moonfuzzy.Bisector)
+        .unwrap()
+      let u = b
+        .infer_mamdani_trace([1.0], n, prod, agg, @moonfuzzy.Bisector)
+        .unwrap()
+      let s = t.outputs[0]
+      let q = u.outputs[0]
+      let same = s.axis == q.axis &&
+        s.aggregate_grades == q.aggregate_grades &&
+        t.contributions[0].implied_grades == u.contributions[0].implied_grades &&
+        t.contributions[1].implied_grades == u.contributions[1].implied_grades
+      let alt = a
+        .infer_mamdani_with([1.0], n, clip, agg, @moonfuzzy.Bisector)
+        .unwrap()[0]
+      let other = b
+        .infer_mamdani_with([1.0], n, prod, agg, @moonfuzzy.Bisector)
+        .unwrap()[0]
+      if n >= 201 {
+        assert_true(same)
+      }
+      assert_eq(s.crisp_value, 6.0)
+      assert_eq(q.crisp_value, 6.0)
+      assert_eq(alt, 6.0)
+      assert_eq(other, 6.0)
+    }
+  }
+}
+
+///|
+test "probability union preserves strict peak order, mirror symmetry and ties" {
+  let x = @moonfuzzy.variable("x", 0.0, 100.0, [
+    @moonfuzzy.right_shoulder("full", 0.0, 1.0).unwrap(),
+    @moonfuzzy.sigmoid("tail", 1.0, 0.0).unwrap(),
+  ]).unwrap()
+  let on = @moonfuzzy.is_set("x", "full")
+  let st = @moonfuzzy.is_set("x", "tail")
+  let inf = @moonfuzzy.min_max_connective()
+  let prod = @moonfuzzy.product_implication()
+  let pr = @moonfuzzy.probabilistic_aggregation()
+  let l = @moonfuzzy.mamdani("y", "L")
+  let r = @moonfuzzy.mamdani("y", "R")
+  let u = @moonfuzzy.variable("y", 0.0, 100.0, [
+    @moonfuzzy.triangle("L", 0.0, 2.0, 4.0).unwrap(),
+    @moonfuzzy.triangle("R", 96.0, 98.0, 100.0).unwrap(),
+  ]).unwrap()
+  let first = @moonfuzzy.rule(st, l, 0.5).unwrap()
+  let second = @moonfuzzy.rule(on, r, 0.5).unwrap()
+  let third = @moonfuzzy.rule(on, l, 0.5).unwrap()
+  let mirror = @moonfuzzy.rule(st, r, 0.5).unwrap()
+  let strict = @moonfuzzy.rule(on, l, 0.49999999999999994).unwrap()
+  let mut j = 0
+  for
+    rs in [
+      [first, second, third, second],
+      [second, third, second, first],
+      [third, mirror, third, second],
+      [third, second, third, second],
+      [strict, second, third, second],
+    ] {
+    let sys = @moonfuzzy.system([x], [u], rs, inf).unwrap()
+    let expected = [98.0, 98.0, 2.0, 50.0, 98.0][j]
+    for v in [36.0, 50.0, 1000.0] {
+      for p in [prod, @moonfuzzy.minimum_implication()] {
+        for n in [2, 11, 101, 1001] {
+          let t = sys
+            .infer_mamdani_trace([v], n, p, pr, @moonfuzzy.MeanOfMaximum)
+            .unwrap()
+          assert_eq(t.outputs[0].crisp_value, expected)
+          assert_eq(
+            sys
+            .infer_mamdani_with([v], n, p, pr, @moonfuzzy.MeanOfMaximum)
+            .unwrap()[0],
+            expected,
+          )
+        }
+      }
+    }
+    j = j + 1
+  }
+}
+
+///|
+test "bisector ignores order and fully covered weaker ramps" {
+  let x = @moonfuzzy.variable("x", 0.0, 1.0, [
+    @moonfuzzy.right_shoulder("on", 0.0, 1.0).unwrap(),
+  ]).unwrap()
+  let on = @moonfuzzy.is_set("x", "on")
+  let y = @moonfuzzy.variable("y", 0.0, 100.0, [
+    @moonfuzzy.triangle("L", 0.0, 3.0, 6.0).unwrap(),
+    @moonfuzzy.triangle("D", 0.0, 3.0, 5.0).unwrap(),
+    @moonfuzzy.triangle("R", 94.0, 97.0, 100.0).unwrap(),
+  ]).unwrap()
+  let min = @moonfuzzy.minimum_implication()
+  let max = @moonfuzzy.maximum_aggregation()
+  for (h, g) in [(0.5, 0.25), (1.0, 0.5), (0.75, 0.5), (0.3, 0.1)] {
+    let a = @moonfuzzy.rule(on, @moonfuzzy.mamdani("y", "L"), h).unwrap()
+    let b = @moonfuzzy.rule(on, @moonfuzzy.mamdani("y", "R"), h).unwrap()
+    for name in ["L", "D"] {
+      let w = @moonfuzzy.rule(on, @moonfuzzy.mamdani("y", name), g).unwrap()
+      for rules in [[w, a, b], [b, a, w], [a, b]] {
+        let m = @moonfuzzy.system(
+          [x],
+          [y],
+          rules,
+          @moonfuzzy.min_max_connective(),
+        ).unwrap()
+        for n in [2, 101, 1001] {
+          let t = m
+            .infer_mamdani_trace([1.0], n, min, max, @moonfuzzy.Bisector)
+            .unwrap()
+          assert_eq(t.outputs[0].crisp_value, 6.0)
+          assert_eq(
+            m
+            .infer_mamdani_with([1.0], n, min, max, @moonfuzzy.Bisector)
+            .unwrap()[0],
+            6.0,
+          )
+        }
+      }
+    }
+  }
+}
+
+///|
+test "MOM retains true widths for translated, nearly point-sized plateaus" {
+  let x = @moonfuzzy.variable("x", 0.0, 100.0, [
+    @moonfuzzy.sigmoid("tail", 1.0, 0.0).unwrap(),
+  ]).unwrap()
+  let on = @moonfuzzy.is_set("x", "tail")
+  let a = @moonfuzzy.rule(on, @moonfuzzy.mamdani("y", "L"), 1.0).unwrap()
+  let b = @moonfuzzy.rule(on, @moonfuzzy.mamdani("y", "R"), 1.0).unwrap()
+  for (radius, expected) in [(2.0, 50.0), (1.0, 34.0)] {
+    let y = @moonfuzzy.variable("y", 0.0, 100.0, [
+      @moonfuzzy.triangle("L", 0.0, 2.0, 4.0).unwrap(),
+      @moonfuzzy.triangle("R", 98.0 - radius, 98.0, 98.0 + radius).unwrap(),
+    ]).unwrap()
+    for rules in [[a, b], [b, a], [b, a, a, b]] {
+      let m = @moonfuzzy.system(
+        [x],
+        [y],
+        rules,
+        @moonfuzzy.min_max_connective(),
+      ).unwrap()
+      for value in [30.0, 32.0, 34.0, 36.0, 37.0, 38.0, 50.0] {
+        for
+          agg in [
+            @moonfuzzy.maximum_aggregation(),
+            @moonfuzzy.probabilistic_aggregation(),
+          ] {
+          for n in [2, 101] {
+            let result = m
+              .infer_mamdani_with(
+                [value],
+                n,
+                @moonfuzzy.minimum_implication(),
+                agg,
+                @moonfuzzy.MeanOfMaximum,
+              )
+              .unwrap()[0]
+            assert_true((result - expected).abs() < 1.0e-10)
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+test "bisector assigns no fictitious area to vertical jumps" {
+  let x = @moonfuzzy.variable("x", 0.0, 1.0, [
+    @moonfuzzy.right_shoulder("on", 0.0, 1.0).unwrap(),
+  ]).unwrap()
+  let on = @moonfuzzy.is_set("x", "on")
+  let a = @moonfuzzy.rule(on, @moonfuzzy.mamdani("y", "L"), 1.0).unwrap()
+  let b = @moonfuzzy.rule(on, @moonfuzzy.mamdani("y", "R"), 1.0).unwrap()
+  for k in [1.0, 3.0] {
+    let y = @moonfuzzy.variable("y", 0.0, 100.0, [
+      @moonfuzzy.triangle("L", 1.0, k, 3.0).unwrap(),
+      @moonfuzzy.triangle("R", 91.0, 90.0 + k, 93.0).unwrap(),
+    ]).unwrap()
+    let m = @moonfuzzy.system([x], [y], [a, b], @moonfuzzy.min_max_connective()).unwrap()
+    for
+      agg in [
+        @moonfuzzy.maximum_aggregation(),
+        @moonfuzzy.probabilistic_aggregation(),
+      ] {
+      for n in [2, 11, 101, 1001] {
+        assert_eq(
+          m
+          .infer_mamdani_with(
+            [1.0],
+            n,
+            @moonfuzzy.minimum_implication(),
+            agg,
+            @moonfuzzy.Bisector,
+          )
+          .unwrap()[0],
+          3.0,
+        )
+      }
+    }
+  }
+}
