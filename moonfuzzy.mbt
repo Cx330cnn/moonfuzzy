@@ -1459,17 +1459,21 @@ fn System::mamdani_evaluate(
             set.outer_top(output.minimum, output.maximum) is Some(edge) {
             // At a saturating endpoint even the gap between two deficits
             // can underflow. Recover the ratio before converting to Double.
-            let geometric = if level == 1.0 && set.membership(edge) == 1.0 {
-              self.firing_correction(
+            let (geometric, expression) = if level == 1.0 &&
+              set.membership(edge) == 1.0 {
+              let extended_powers = Array()
+              let h = self.firing_correction(
                 self.rules[rule_index],
                 values,
                 firing,
                 extended=true,
+                powers=extended_powers,
               )
+              (h, extended_powers.get(0))
             } else {
-              exact_firing
+              (exact_firing, powers.get(0))
             }
-            set.endpoint_cut(output, edge, cut_level, geometric)
+            set.endpoint_cut(output, edge, cut_level, geometric, expression)
           } else {
             None
           }
@@ -2067,6 +2071,7 @@ fn FuzzySet::endpoint_cut(
   edge : Double,
   level : Double,
   exact : Ratio?,
+  expansion : ExpGrade?,
 ) -> PeakSpan? {
   let cap = match exact {
     Some(c) => c
@@ -2086,9 +2091,63 @@ fn FuzzySet::endpoint_cut(
       },
     )
   }
-  let peak = self.peak_grade(edge, coordinate_ratio(edge), extended=true)
-  guard cap.n > 0N && peak.larger(cap) else { return None }
-  let diff = peak - cap
+  // A sigmoid cap may itself be one of the generated steps. Recover the
+  // shared coordinate before a rounded logit creates a second knot on
+  // only one side. Rounding proposes an exponent; symbolic cancellation
+  // must prove the identity, so an adjacent weight is never snapped.
+  if self.shape is Sigmoid(k, c) &&
+    expansion is Some(firing) &&
+    level > 0.0 &&
+    level < 1.0 {
+    let z = rational(@math.round(sigmoid_logit(level)))
+    let slope = coordinate_ratio(k)
+    let pos = coordinate_ratio(c) + z * ratio(slope.d, slope.n)
+    if !coordinate_ratio(output.minimum).larger(pos) &&
+      !pos.larger(coordinate_ratio(output.maximum)) &&
+      self.peak_expression(pos) is Some(expr) &&
+      expr.difference(firing) is Some(delta) &&
+      delta.top.terms.is_empty() {
+      // Reuse the generator's displayed label too. Two adjacent Double
+      // labels for this same position would count one maximum twice.
+      let origins : Map[Int64, Ratio] = Map([])
+      let mut x = pos.approx()
+      for label in smooth_knots(self.shape, c, Some(origins)) {
+        if origins.get(label.reinterpret_as_int64()) is Some(q) &&
+          q.n == pos.n &&
+          q.d == pos.d &&
+          label >= output.minimum &&
+          label <= output.maximum {
+          x = label
+          break
+        }
+      }
+      let offset = pos - coordinate_ratio(x)
+      return Some(
+        if k > 0.0 {
+          { lo: x, hi: output.maximum, left: offset, right: zero_offset, }
+        } else {
+          { lo: output.minimum, hi: x, left: zero_offset, right: offset, }
+        },
+      )
+    }
+  }
+  let at = coordinate_ratio(edge)
+  let peak = self.peak_grade(edge, at, extended=true)
+  guard cap.n > 0N else { return None }
+  // Comparing separately rounded evaluations of identical expressions can
+  // manufacture a narrow plateau, excluding every other isolated maximum.
+  let diff = if expansion is Some(firing) &&
+    self.peak_expression(at) is Some(shape) &&
+    shape.difference(firing) is Some(delta) &&
+    delta.residual() is Some(gap) {
+    gap
+  } else {
+    peak - cap
+  }
+  if diff.n == 0N && cap.n < cap.d {
+    return Some(span_of(edge, edge))
+  }
+  guard diff.n > 0N else { return None }
   let change = @math.ln_1p((diff * ratio(cap.d, cap.n)).approx())
   let width = match self.shape {
     Sigmoid(k, _) => {
@@ -2686,6 +2745,7 @@ fn controller_value(
       let hidden = Array()
       let relative = Array()
       let mut best_relative = 0.0
+      let landmarks = m.landmarks()
       for i, sample in samples {
         winners[i] = false
         if (sample.height - peak).abs() <= peak * 1.0e-14 {
@@ -2694,7 +2754,7 @@ fn controller_value(
           column.clear()
           let h = m.height(
             axis[i],
-            m.exact_x(axis, i, None),
+            m.exact_x(axis, i, None, landmarks),
             None,
             hidden~,
             relative~,
@@ -2945,49 +3005,51 @@ fn compensated_add(sum : (Double, Double), term : Double) -> (Double, Double) {
 }
 
 ///|
+// Use the original binary factors, without rounding the products first.
+// Both the diagnostic dot product and a cancelled weighted mean need this.
+fn exact_linear(
+  bias : Double,
+  coefficients : Array[Double],
+  values : Array[Double],
+) -> Ratio {
+  let mut sum = rational(bias)
+  for i, x in values {
+    if coefficients[i] != 0.0 && x != 0.0 {
+      sum = sum + rational(coefficients[i]) * rational(x)
+    }
+  }
+  sum
+}
+
+///|
 fn linear_value(
   bias : Double,
   coefficients : Array[Double],
   values : Array[Double],
 ) -> Double {
-  // Separate very large and very small products. A common divisor based
-  // only on the coefficients can still overflow on large inputs, and can
-  // erase an ordinary term when the large products cancel. 2^544 on both
-  // factors leaves enough headroom even for Int32.MAX products of MAX_VALUE.
-  let power = 5.758609657015292e163
-  let mut large = (0.0, 0.0)
-  let mut middle = (0.0, 0.0)
-  let mut small = (0.0, 0.0)
-  if bias.abs() > 1.0e290 {
-    large = (bias / power / power, 0.0)
-  } else {
-    middle = (bias, 0.0)
-  }
+  let mut peak = bias.abs()
+  let mut sum = (bias, 0.0)
   for i, x in values {
     let a = coefficients[i]
-    let product = a * x
-    if product.abs() > 1.0e290 {
-      large = compensated_add(large, a / power * (x / power))
-    } else if product.abs() < 1.0e-290 && a != 0.0 && x != 0.0 {
-      small = compensated_add(small, a * power * (x * power))
-    } else {
-      // Preserve the bits lost before the addition as well. For example
-      // (n-1)*(n+1) can round to n*n while their difference is -1.
-      middle = compensated_add(
-        compensated_add(middle, product),
-        product_tail(a, x, product),
-      )
+    if a == 0.0 || x == 0.0 {
+      continue
     }
+    let p = a * x
+    // A common scale can erase an ordinary term if much larger products
+    // cancel. Avoid overflow and underflow in the products themselves.
+    if p.abs() > 1.0e290 || p.abs() < 1.0e-290 {
+      return exact_linear(bias, coefficients, values).approx()
+    }
+    peak = or_max(peak, p.abs())
+    sum = compensated_add(compensated_add(sum, p), product_tail(a, x, p))
   }
-  let normal = middle.0 + middle.1
-  if large.0 + large.1 != 0.0 {
-    let combined = compensated_add(large, normal / power / power)
-    (combined.0 + combined.1) * power * power
-  } else if normal.abs() < 1.0e-100 {
-    let combined = compensated_add(small, normal * power * power)
-    (combined.0 + combined.1) / power / power
+  let estimate = sum.0 + sum.1
+  // The correction can itself suffer cancellation. Switch arithmetic,
+  // rather than treating a near-zero residual as zero.
+  if peak > 0.0 && (estimate.abs() <= peak / 65536.0 || !finite(estimate)) {
+    exact_linear(bias, coefficients, values).approx()
   } else {
-    normal
+    estimate
   }
 }
 
@@ -3016,6 +3078,46 @@ fn weighted_term(raw : Double, weight : Double, value : Double) -> Double {
   } else {
     grade * value
   }
+}
+
+///|
+// A small result between opposite signs may consist entirely of the
+// bits lost while multiplying, before compensated addition even starts.
+// Replay only such outputs, in the original units, including both factors
+// of the activation. The inputs and active consequents were checked above.
+fn System::cancelled_average(
+  self : System,
+  output : String,
+  values : Array[Double],
+  activations : Array[RuleActivation],
+) -> Double {
+  let mut sum = rational(0.0)
+  let mut total = rational(0.0)
+  for i, r in self.rules {
+    let grade = activations[i].antecedent_grade
+    if grade == 0.0 || r.weight == 0.0 {
+      continue
+    }
+    let value = match r.consequent {
+      SugenoConstant(name, c) if name == output => rational(c)
+      SugenoLinear(name, b, coefficients) if name == output =>
+        exact_linear(b, coefficients, values)
+      _ => continue
+    }
+    // A rounded 1/3 times 3/4 is not exactly 1/4. Recover the grade
+    // before weighting it, using the same premise algebra as Mamdani.
+    // If reconstruction exceeds its budget, prefer the displayed product
+    // unless it underflowed, in which case both factors are still needed.
+    let strength = match self.reconstructed_firing(r, values, extended=true) {
+      Some(h) if h.n > 0N => h
+      _ if activations[i].weighted_grade > 0.0 =>
+        rational(activations[i].weighted_grade)
+      _ => rational(grade) * rational(r.weight)
+    }
+    total = total + strength
+    sum = sum + strength * value
+  }
+  (sum * ratio(total.d, total.n)).approx()
 }
 
 ///|
@@ -3120,7 +3222,15 @@ pub fn System::infer_sugeno(
       let high = compensated_add(large, numerator.0 / factor)
       (compensated_add(high, numerator.1 / factor), large_unit)
     }
-    let mean = (sum.0 + sum.1) / total * unit
+    let estimate = (sum.0 + sum.1) / total * unit
+    // The threshold selects the arithmetic, not whether the result is zero.
+    let mean = if lower < 0.0 &&
+      upper > 0.0 &&
+      estimate.abs() <= or_max(-lower, upper) / 65536.0 {
+      self.cancelled_average(output.name, values, activations)
+    } else {
+      estimate
+    }
     // A positive weighted average is bounded by the active values, not by
     // the declared output domain. At MAX_VALUE one rounding step can turn
     // that bound into infinity. Non-finite consequents were rejected above.
@@ -3707,6 +3817,25 @@ priv struct MassModel {
 }
 
 ///|
+// A sigmoid stride such as 1/6 is not the rounded label printed in the
+// trace. Recover generated landmarks consistently for both peak and area
+// comparisons, even when they coincide with a base-grid sample.
+fn MassModel::landmarks(self : MassModel) -> Map[Int64, Ratio] {
+  let landmarks : Map[Int64, Ratio] = Map([])
+  for t in self.terms {
+    if t.omit || t.firing == 0.0 {
+      continue
+    }
+    match t.set.shape {
+      Gaussian(c, _) | Sigmoid(_, c) =>
+        ignore(smooth_knots(t.set.shape, c, Some(landmarks)))
+      _ => ()
+    }
+  }
+  landmarks
+}
+
+///|
 fn MassModel::sample_position(
   self : MassModel,
   axis : Array[Double],
@@ -4017,6 +4146,15 @@ fn sigmoid_factor(
 ///|
 // An endpoint may carry a factor even if its premise is entirely linear.
 // Keep just the operand selected by minimum, or the whole product.
+fn FuzzySet::peak_expression(self : FuzzySet, at : Ratio) -> ExpGrade? {
+  match self.shape {
+    Gaussian(c, s) => Some(exp_factor(gaussian_exponent(at, c, s), false))
+    Sigmoid(k, c) => sigmoid_factor(at, k, c, false)
+    _ => None
+  }
+}
+
+///|
 fn FuzzySet::implied_peak(
   self : FuzzySet,
   x : Double,
@@ -4025,11 +4163,7 @@ fn FuzzySet::implied_peak(
   firing : ExpGrade?,
   implication : Implication,
 ) -> (Ratio, ExpGrade?) {
-  let shape = match self.shape {
-    Gaussian(c, s) => Some(exp_factor(gaussian_exponent(at, c, s), false))
-    Sigmoid(k, c) => sigmoid_factor(at, k, c, false)
-    _ => None
-  }
+  let shape = self.peak_expression(at)
   let grade = if shape is Some(f) && f.evaluate() is Some(h) {
     h
   } else {
@@ -4258,6 +4392,26 @@ fn System::firing_correction(
   extended~ : Bool = false,
   powers~ : Array[ExpGrade] = [],
 ) -> Ratio? {
+  guard self.reconstructed_firing(rule, values, extended~, powers~)
+    is Some(precise) else {
+    return None
+  }
+  let visible = rational(firing)
+  if precise.n == visible.n && precise.d == visible.d {
+    None
+  } else {
+    Some(precise)
+  }
+}
+
+///|
+fn System::reconstructed_firing(
+  self : System,
+  rule : Rule,
+  values : Array[Double],
+  extended~ : Bool,
+  powers~ : Array[ExpGrade] = [],
+) -> Ratio? {
   let stack : Array[Ratio] = []
   let one = rational(1.0)
   guard premise_steps(
@@ -4283,12 +4437,7 @@ fn System::firing_correction(
     g.evaluate() is Some(h) {
     let weight = weight_ratio(rule.weight)
     powers.push(g.scaled(weight))
-    let exact = h * weight
-    let visible = rational(firing)
-    if exact.n == visible.n && exact.d == visible.d {
-      return None
-    }
-    return Some(exact)
+    return Some(h * weight)
   }
   for step in steps {
     match step {
@@ -4323,13 +4472,7 @@ fn System::firing_correction(
         }
     }
   }
-  let precise = stack[0] * weight_ratio(rule.weight)
-  let public_grade = rational(firing)
-  if precise.n == public_grade.n && precise.d == public_grade.d {
-    None
-  } else {
-    Some(precise)
-  }
+  Some(stack[0] * weight_ratio(rule.weight))
 }
 
 ///|
@@ -4338,6 +4481,7 @@ fn MassModel::exact_x(
   axis : Array[Double],
   k : Int32,
   cut : (Double, Double, Double)?,
+  landmarks : Map[Int64, Ratio],
 ) -> Ratio {
   let x = axis[k]
   match cut {
@@ -4362,14 +4506,15 @@ fn MassModel::exact_x(
             (span.lo == x || span.hi == x) &&
             span.lo != span.hi {
             let delta = if span.lo == x { span.left } else { span.right }
-            if delta.n != 0N {
-              let at = coordinate_ratio(x) + delta
-              if shared is Some(prev) && (prev.n != at.n || prev.d != at.d) {
-                return coordinate_ratio(x)
-              }
-              shared = Some(at)
-              count += 1
+            // A cut owns the coordinate even when its offset happens to be
+            // zero. Otherwise only one of two reflected cuts may be moved
+            // onto a nearby smooth landmark with the same Double label.
+            let at = coordinate_ratio(x) + delta
+            if shared is Some(prev) && (prev.n != at.n || prev.d != at.d) {
+              return coordinate_ratio(x)
             }
+            shared = Some(at)
+            count += 1
           }
           if !term.omit && term.cut_at(x) is Some((zero, top, h)) {
             let cap = match term.exact_firing {
@@ -4390,6 +4535,11 @@ fn MassModel::exact_x(
         }
       }
       if count > 0 && k != 0 && k + 1 < axis.length() && shared is Some(at) {
+        at
+      } else if k > 0 &&
+        k + 1 < axis.length() &&
+        self.indices[k] == -1 &&
+        landmarks.get(x.reinterpret_as_int64()) is Some(at) {
         at
       } else {
         self.sample_position(axis, k)
@@ -4834,12 +4984,13 @@ fn MassModel::gap_balance(
   let mut track = self.terms.iter().any(t => t.expansion is Some(_))
   let parts : Array[ExpGrade] = []
   let mut start = first
-  let mut left = self.exact_x(axis, first, knots[first].cut)
+  let landmarks = self.landmarks()
+  let mut left = self.exact_x(axis, first, knots[first].cut, landmarks)
   for end in (first + 1)..<(last + 1) {
     if end < last && knots[end].skip {
       continue
     }
-    let right = self.exact_x(axis, end, knots[end].cut)
+    let right = self.exact_x(axis, end, knots[end].cut, landmarks)
     if knots[start].outgoing.value > 0.0 || knots[end].incoming.value > 0.0 {
       let mass = match self.clipped_mass(axis[start], axis[end], left, right) {
         Some(exact) => {
@@ -4970,6 +5121,39 @@ fn MassModel::valley_height(
 }
 
 ///|
+// Thresholds select a more accurate quadrature, never equality.
+fn MassModel::needs_valley_review(
+  self : MassModel,
+  knots : Array[MassKnot],
+  start : Int32,
+  end : Int32,
+  limit : Double,
+  near_start : Bool,
+  near_end : Bool,
+) -> Bool {
+  let weak = h => h > 0.0 && h < limit
+  if (near_start && weak(knots[start].incoming.value)) ||
+    (near_end && weak(knots[end].outgoing.value)) {
+    return true
+  }
+  let a = knots[start].outgoing.value
+  let b = knots[end].incoming.value
+  if and_min(a, b) >= limit ||
+    (!near_start && !near_end && or_max(a, b) >= limit) {
+    return false
+  }
+  weak(a) ||
+  weak(b) ||
+  self.terms
+  .iter()
+  .any(t => {
+    !t.omit &&
+    t.firing > 0.0 &&
+    (t.set.shape is Gaussian(_, _) || t.set.shape is Sigmoid(_, _))
+  })
+}
+
+///|
 fn MassModel::valley_bisector(
   self : MassModel,
   axis : Array[Double],
@@ -4977,38 +5161,12 @@ fn MassModel::valley_bisector(
   first : Int32,
   last : Int32,
 ) -> Double? {
-  guard self.terms
-    .iter()
-    .any(t => {
-      !t.omit &&
-      t.firing > 0.0 &&
-      (t.set.shape is Gaussian(_, _) || t.set.shape is Sigmoid(_, _))
-    }) else {
-    return None
-  }
+  // Rounded grid positions on linear slopes and minimum cuts can also
+  // dominate the mass of a positive valley. Reconstruct those cells just
+  // as for smooth consequents. Leave true zero gaps to gap_balance.
   let model = self.shared_caps()
-  let landmarks : Map[Int64, Ratio] = Map([])
-  for t in model.terms {
-    if t.omit || t.firing == 0.0 {
-      continue
-    }
-    match t.set.shape {
-      Gaussian(c, _) | Sigmoid(_, c) =>
-        ignore(smooth_knots(t.set.shape, c, Some(landmarks)))
-      _ => ()
-    }
-  }
-  let position = k => {
-    if k > 0 &&
-      k + 1 < axis.length() &&
-      model.indices[k] == -1 &&
-      knots[k].cut is None &&
-      landmarks.get(axis[k].reinterpret_as_int64()) is Some(at) {
-      at
-    } else {
-      model.exact_x(axis, k, knots[k].cut)
-    }
-  }
+  let landmarks = model.landmarks()
+  let position = k => model.exact_x(axis, k, knots[k].cut, landmarks)
   let mut left = position(first)
   let mut a = model.valley_height(axis[first], left, false)
   let cells : Array[(Int32, Ratio)] = []
@@ -5076,7 +5234,7 @@ fn area_bisector(
   let mut review_limit = 0.0
   for pass in 0..<2 {
     if pass == 1 && !parts.is_empty() {
-      review_limit = parts[parts.length() - 1].abs() * 1.0e-12
+      review_limit = review_limit + parts[parts.length() - 1].abs() * 1.0e-12
     }
     let factor = if pass == 0 { -sy } else { 2.0 * sy }
     let mut start = first
@@ -5084,10 +5242,14 @@ fn area_bisector(
       if end < last && !mass_knots.is_empty() && mass_knots[end].skip {
         continue
       }
-      let previous = if parts.is_empty() {
-        0.0
-      } else {
-        parts[parts.length() - 1]
+      // The leading component tells us the sign, not the distance to half.
+      // Cancellation can leave several significant terms. Sum them from
+      // small to large before mutating the expansion for the next cell.
+      let mut previous = 0.0
+      if pass == 1 {
+        for part in parts {
+          previous = previous + part
+        }
       }
       let (width, tail) = compensated_add(
         (axis[end] * sx, 0.0),
@@ -5105,6 +5267,15 @@ fn area_bisector(
       }
       let a = left.value * factor
       let b = right.value * factor
+      // A small width can lose many bits when its two decimal coordinates
+      // are far from zero. Include the error scale of both original labels
+      // in the trigger, not just that of their difference. This only asks
+      // for a geometric replay; its result still determines strict order.
+      if pass == 0 && model is Some(_) {
+        let labels = axis[start].abs() * sx + axis[end].abs() * sx
+        review_limit = review_limit +
+          labels * 1.7763568394002505e-15 * (a + b).abs()
+      }
       left.accumulate(parts, width, factor)
       right.accumulate(parts, width, factor)
       left.accumulate(parts, tail, factor)
@@ -5146,17 +5317,19 @@ fn area_bisector(
             parts.push(residual)
           }
         }
-        // Only request the more expensive quadrature at an ill-conditioned
-        // crossing. The trigger does not decide equality or snap to a peak.
+        // An almost balanced prefix can end on the high side of a
+        // vertical edge. Check both one-sided heights before committing
+        // to a cell; a tiny positive shelf is not an empty gap.
         if model is Some(m) &&
           (parts.is_empty() || parts[parts.length() - 1] > 0.0) &&
           (a > 0.0 || b > 0.0) &&
-          and_min(a, b) < maximum * factor * 1.0e-4 &&
-          (
-            previous.abs() <= review_limit ||
-            parts.is_empty() ||
-            parts[parts.length() - 1].abs() <= review_limit ||
-            or_max(a, b) < maximum * factor * 1.0e-4
+          m.needs_valley_review(
+            mass_knots,
+            start,
+            end,
+            maximum * 1.0e-4,
+            previous.abs() <= review_limit,
+            parts.is_empty() || parts[parts.length() - 1].abs() <= review_limit,
           ) &&
           m.valley_bisector(axis, mass_knots, first, last) is Some(median) {
           return Ok(median)
@@ -6048,6 +6221,18 @@ fn FuzzySet::cut(
         let attainable = self.membership(edge)
         if attainable < alpha {
           return Ok(None)
+        }
+        // A linear inverse can round just beyond a clipped domain, even
+        // though its endpoint attained the requested Double grade. Keep
+        // that contact, without adding width to a controller plateau.
+        if !geometric && (start > maximum || end < minimum) {
+          match self.shape {
+            Triangle(_, _, _)
+            | Trapezoid(_, _, _, _)
+            | LeftShoulder(_, _)
+            | RightShoulder(_, _) => return Ok(Some((edge, edge)))
+            _ => ()
+          }
         }
       }
       let clipped_start = if start < minimum { minimum } else { start }
