@@ -2,9 +2,11 @@
 
 MoonFuzzy 是面向 MoonBit 的模糊推理库原型：把连续数值、语言变量、隶属集合与 IF–THEN 规则组合起来，计算 Mamdani 或 Sugeno 输出。它处理的是模糊逻辑控制，不是 fuzzy string matching（文本模糊搜索）。
 
+> **0.1.11 · 修正非线性等价规则的选峰与面积二分**：高斯和 Sigmoid 的等价前件、概率和规则换序或把一条规则的面积拆到多个区间，都可能因舍入而改变选峰或面积二分的结果。比较时先合并相同指数项，保留 Sigmoid 的分母；比较峰高或分拆后的面积时，先通分再判断差值。在线性斜边上，截顶位置和激活度一起参与面积比较。Gaussian 或 Sigmoid 双峰间的隶属度极低但仍为正时，使用原始网格分数和曲线补点位置复算面积，避免坐标舍入放大成二分点跳变。回归还检查了相邻权重和额外正贡献能否打破并列。非线性截顶的峰位与峰高采用同一校正激活度。Gaussian 与 Sigmoid 的解析截集在十进制网格与相邻浮点数之间保持坐标计算一致，避免漏掉已达到阈值的闭区间端点。公开接口和采样输出类型不变。
+
 > **0.1.10 · 修正采样、并列判定与覆盖统计**：对重叠的镜像后件，二分与选峰比较保留原始网格分数和截断坐标。计算二分面积时，垂直边按两侧极限处理，显示跳变的辅助点不额外分割积分区间。修正 Gaussian 和 Sigmoid 的等距判定、非线性截顶后件的镜像选峰、高斯补集连乘的强度排序、跨前后件的等价高斯乘积和概率或拆分规则的并列比较、概率或与覆盖均值的临界舍入，以及一阶 Sugeno 中相反乘积抵消时的精度损失。
 >
-> 这些修正不将相近值一概视为相等。混合高斯乘积与概率和的比较最多展开 32 个不同指数项，超过限制时回到逐步计算；不保证任意实数表达式都能精确化简。
+> 这些修正不将相近值一概视为相等。高斯与 Sigmoid 混合运算的比较在分子、分母中各最多展开 32 个不同指数项，超过限制时回到逐步计算；不保证任意实数表达式都能精确化简。
 
 > **0.1.9 · 修正面积二分、并列峰与边界采样**：在三角形斜边上叠加常数底座时，概率和仍是直线。`Bisector` 按直线端点比较面积，保留多层底座的舍入余量，不因加密网格跳到空隙另一侧。两条同时变化的斜边形成的非线性概率和仍按采样折线近似。
 >
@@ -22,7 +24,7 @@ MoonFuzzy 是面向 MoonBit 的模糊推理库原型：把连续数值、语言�
 
 > **0.1.2 · Mamdani 采样修复**：当规则已激活时，推理器会在基础网格上补入后件的关键点。对于输出域 `[0,10]` 内完全激活的三角形 `(0,5,10)`，即使 `resolution=2`，质心也是 `5`。0.1.1 在这个例子中会误报 `NoFiredRule`。
 
-[Release](https://github.com/Cx330cnn/moonfuzzy/releases/tag/0.1.10) · [MoonCakes 中文文档](https://mooncakes.io/docs/Cx330cnn/moonfuzzy) · [CI](https://github.com/Cx330cnn/moonfuzzy/actions/workflows/moonbit.yml)
+[Release](https://github.com/Cx330cnn/moonfuzzy/releases/tag/0.1.11) · [MoonCakes 中文文档](https://mooncakes.io/docs/Cx330cnn/moonfuzzy) · [CI](https://github.com/Cx330cnn/moonfuzzy/actions/workflows/moonbit.yml)
 
 ## 适用场景与用户
 
@@ -37,7 +39,8 @@ MoonFuzzy 是面向 MoonBit 的模糊推理库原型：把连续数值、语言�
 - 三角形、梯形、单点、Gaussian、Sigmoid、左肩形和右肩形隶属函数；形状参数拒绝 NaN/Infinity 和无效顺序。
 - 有界语言变量、批量 fuzzify、并列最大标签查询、归一化 Gini 模糊分类歧义度，以及网格化语言分区缺口扫描/域归一化。
 - `AND`、`OR`、`NOT` 前件树；minimum-AND/maximum-OR、product-AND/probabilistic-sum-OR，以及明确标注为非标准 max-max 的连接策略。
-- 加权规则；建模时检查变量/集合重名、规则前件/后件引用与 Sugeno 系数维度；按规则索引返回原始与加权激活值，并可对调用方提供的输入样本集计算经验覆盖率；Sugeno API 可逐条报告激活度、后件值及加权项；Mamdani trace API 可导出每条规则的采样蕴涵曲线、聚合曲线与清晰值；同一模型支持输入域校验和批量推理。
+- 独立的 `variable` 按传入顺序保留各个集合。`classify` 和 `maximizers` 不合并同名集合，分类歧义按集合而不是按名称计算。教学时请为每个集合使用不同的名称。
+- 加权规则；构造 `system` 时检查变量/集合重名、规则前件/后件引用与 Sugeno 系数维度；按规则索引返回原始与加权激活值，并可对调用方提供的输入样本集计算经验覆盖率；Sugeno API 可逐条报告激活度、后件值及加权项；Mamdani trace API 可导出每条规则的采样蕴涵曲线、聚合曲线与清晰值；同一模型支持输入域校验和批量推理。
 - Mamdani：默认采样输出域、最小蕴涵/最大聚合与分段线性采样质心；扩展 API 可选择积蕴涵、概率和聚合及多种解模糊策略。
 - Sugeno：零阶常数与一阶线性后件的加权平均。
 - 采样曲线提供面积、离散 alpha-cut、线性插值及质心/面积平分近似/最大隶属度均值；模糊集合还支持解析 alpha-cut 和采样 fuzzy-Jaccard 比较。
@@ -73,19 +76,19 @@ moon test --target wasm --deny-warn
 moon run --target wasm cmd/main
 ```
 
-示例构造一个温度到风扇命令的 Sugeno 控制器；输入 `5.0` 时，两条规则等强激活，输出 `50`。示例源代码位于 [`cmd/main/main.mbt`](cmd/main/main.mbt)。当前源码 226 项测试（38 项白盒、188 项公开入口黑盒）覆盖形状边界与不变量、参数错误、模型引用、Mamdani/Sugeno 独立数值预期、批量等价、规则覆盖/trace、分类、alpha-cut、采样工具、非有限数值与数组快照。将上述命令中的 `wasm` 替换为 `wasm-gc` 或 `js` 可复验其它受测目标。
+示例构造一个温度到风扇命令的 Sugeno 控制器；输入 `5.0` 时，两条规则等强激活，输出 `50`。示例源代码位于 [`cmd/main/main.mbt`](cmd/main/main.mbt)。当前源码 241 项测试（38 项白盒、203 项公开入口黑盒）覆盖形状边界与不变量、参数错误、模型引用、Mamdani/Sugeno 独立数值预期、批量等价、规则覆盖/trace、分类、alpha-cut、采样工具、非有限数值与数组快照。将上述命令中的 `wasm` 替换为 `wasm-gc` 或 `js` 可复验其它受测目标。
 
 ## 下游接入
 
 **使用本地源码**：先在独立目录运行 `moon new fuzzy-consumer`，使用下方同一模块依赖和包导入，在消费者根目录创建 `moon.work`，内容为 `members = [".", "../MoonFuzzy",]`（相对路径按实际位置调整）。工作区用本地模块覆盖同名注册表模块；用下面的示例和命令检查、构建并运行。如需验证注册表安装，请使用没有工作区覆盖的新目录。
 
-**从 MoonCakes 安装 0.1.10**：不创建上述 `moon.work`。
+**从 MoonCakes 安装 0.1.11**：不创建上述 `moon.work`。
 
-创建独立目录，运行 `moon new fuzzy-consumer` 并进入该目录，再运行 `moon add Cx330cnn/moonfuzzy@0.1.10`。模块名为 `Cx330cnn/moonfuzzy`，版本固定为 `0.1.10`。也可在消费者的 `moon.mod` 中固定依赖：
+创建独立目录，运行 `moon new fuzzy-consumer` 并进入该目录，再运行 `moon add Cx330cnn/moonfuzzy@0.1.11`。模块名为 `Cx330cnn/moonfuzzy`，版本固定为 `0.1.11`。也可在消费者的 `moon.mod` 中固定依赖：
 
 ```moonbit
 import {
-  "Cx330cnn/moonfuzzy@0.1.10"
+  "Cx330cnn/moonfuzzy@0.1.11"
 }
 ```
 
